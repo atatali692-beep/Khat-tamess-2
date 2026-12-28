@@ -1,0 +1,6 @@
+{
+  "name": "خط النار — معركة البث المباشر",
+  "description": "لعبة معركة عسكرية تفاعلية (أحمر ضد أزرق) جاهزة للبث المباشر على TikTok LIVE مع دعم 16:9 و 9:16 وربط TikFinity WebSocket ومؤثرات صوتية تكتيكية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
