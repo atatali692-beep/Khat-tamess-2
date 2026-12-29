@@ -56,7 +56,9 @@ export function AssetPreview3D({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
-    mount.innerHTML = '';
+    while (mount.firstChild) {
+      mount.removeChild(mount.firstChild);
+    }
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -159,15 +161,20 @@ export function AssetPreview3D({
       }
     );
 
-    const onResize = () => {
-      if (disposed || !mount) return;
-      const w = Math.max(240, mount.clientWidth);
-      const h = Math.max(220, mount.clientHeight);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-    };
-    window.addEventListener('resize', onResize);
+    let resizeRafId = 0;
+    const resizeObs = new ResizeObserver(() => {
+      if (disposed || resizeRafId) return;
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = 0;
+        if (disposed || !mount) return;
+        const w = Math.max(240, mount.clientWidth);
+        const h = Math.max(220, mount.clientHeight);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
+      });
+    });
+    resizeObs.observe(mount);
 
     const animate = () => {
       if (disposed) return;
@@ -180,7 +187,8 @@ export function AssetPreview3D({
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', onResize);
+      if (resizeRafId) cancelAnimationFrame(resizeRafId);
+      resizeObs.disconnect();
       controls.dispose();
       controlsRef.current = null;
       if (loadedRoot) {
@@ -196,6 +204,9 @@ export function AssetPreview3D({
       envTex.dispose();
       pmrem.dispose();
       renderer.dispose();
+      if (renderer.domElement.parentElement === mount) {
+        mount.removeChild(renderer.domElement);
+      }
     };
   }, [glbBuffer, sketchfabEmbedUrl]);
 

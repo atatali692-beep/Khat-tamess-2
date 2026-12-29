@@ -1,9 +1,11 @@
 import { TacticalAudioMixer } from '../game/audio';
 import {
+  BASE_MAX_HP,
   type BattleFeedItem,
   type GamePhase,
   type GameSettings,
   type HudSnapshot,
+  type InitialArmyPreset,
   type MapId,
   type MatchStats,
   type MegaAlert,
@@ -65,8 +67,22 @@ export interface NextGenEngineCallbacks {
   getViewerCount: () => number;
 }
 
-const DEFAULT_BASE_HP = 12000;
 const BENCHMARK_FRAMES = 90;
+
+interface ReserveOrder {
+  unit: UnitType;
+  count: number;
+  sender: string;
+}
+
+interface StaggeredWaveOrder {
+  team: Team;
+  delayLeft: number;
+  sender: string;
+  label: string;
+  units: { unit: UnitType; count: number }[];
+  focusUnit: UnitType;
+}
 
 export class NextGenMilitaryEngine {
   private readonly sim: MilitarySimulation;
@@ -117,6 +133,13 @@ export class NextGenMilitaryEngine {
   private activeMegaAlert: MegaAlert | null = null;
   private nextAlertId = 1;
 
+  // Real visible reserve queues (enforces maxActiveUnits cleanly with 1:1 exact reporting)
+  private redReserveQueue: ReserveOrder[] = [];
+  private blueReserveQueue: ReserveOrder[] = [];
+  private redReserveTimer = 0;
+  private blueReserveTimer = 0;
+  private staggeredWaves: StaggeredWaveOrder[] = [];
+
   constructor(
     mount: HTMLElement,
     settings: GameSettings,
@@ -131,13 +154,13 @@ export class NextGenMilitaryEngine {
 
     this.sim = new MilitarySimulation({
       mapId: settings.mapId,
-      redBaseMaxHp: DEFAULT_BASE_HP,
-      blueBaseMaxHp: DEFAULT_BASE_HP,
+      redBaseMaxHp: BASE_MAX_HP,
+      blueBaseMaxHp: BASE_MAX_HP,
     });
     this.prepDuration = Math.max(60, settings.prepSeconds || 120);
     this.prepCountdown = this.prepDuration;
     this.sim.holdFrontline = true;
-    this.sim.seedInitialArmy();
+    this.sim.seedInitialArmy(settings.initialArmyPreset ?? 'small');
 
     this.renderer = new InstancedBattleRenderer(
       mount,
@@ -165,6 +188,7 @@ export class NextGenMilitaryEngine {
 
   private async restoreSavedAssetsFromDb(): Promise<void> {
     const loadedAssetBySlot = new Map<AssetSlotId, string>();
+    const loadedAssetSavedAt = new Map<AssetSlotId, number>();
 
     // 1. First load models committed to the project / GitHub (/assets-manifest.json -> /models/<slot>.glb)
     try {
@@ -174,7 +198,8 @@ export class NextGenMilitaryEngine {
         for (const entry of entries) {
           if (!this.running || !entry?.localGlbPath) continue;
           try {
-            const res = await fetch(entry.localGlbPath);
+            const bust = entry.savedAt || Date.now();
+            const res = await fetch(`${entry.localGlbPath}?v=${bust}`, { cache: 'no-store' });
             if (!res.ok) continue;
             const buf = await res.arrayBuffer();
             const meta = {
@@ -197,6 +222,7 @@ export class NextGenMilitaryEngine {
               );
             }
             loadedAssetBySlot.set(entry.slot, entry.id);
+            loadedAssetSavedAt.set(entry.slot, entry.savedAt ?? 0);
           } catch {
             // Skip broken/missing entry and try IndexedDB fallback
           }
@@ -206,7 +232,8 @@ export class NextGenMilitaryEngine {
       // No project manifest yet
     }
 
-    // 2. Load ONLY missing or newer browser-local IndexedDB bindings (prevents re-parsing 30MB twice!)
+    // 2. Load ONLY missing or strictly newer browser-local IndexedDB bindings.
+    //    Auto-unbind stale superseded entries (e.g. old mint-restored-sam radar plane!) so they NEVER overwrite project files again.
     try {
       const bindings = await getBoundAssetsForEngine();
       if (!this.running || bindings.length === 0) {
@@ -215,8 +242,19 @@ export class NextGenMilitaryEngine {
       }
       for (const { unitType, asset } of bindings) {
         if (!this.running) return;
-        if (loadedAssetBySlot.get(unitType) === asset.id) {
-          continue;
+        const manifestId = loadedAssetBySlot.get(unitType);
+        const manifestSavedAt = loadedAssetSavedAt.get(unitType) ?? 0;
+        if (manifestId !== undefined) {
+          const isSameAsset = manifestId === asset.id;
+          const isStaleLegacySam = unitType === 'sam' && asset.id === 'mint-restored-sam';
+          const isOlderOrEqual = (asset.savedAt ?? 0) <= manifestSavedAt;
+          if (isSameAsset) {
+            continue;
+          }
+          if (isStaleLegacySam || isOlderOrEqual) {
+            void unbindUnit(unitType).catch(() => {});
+            continue;
+          }
         }
         const meta = {
           fileName: `${asset.name}.glb`,
@@ -293,6 +331,8 @@ export class NextGenMilitaryEngine {
         this.roundSeconds += dt;
       }
 
+      this.drainStaggeredWaves(dt);
+      this.drainReserves(dt);
       this.sim.step(dt);
 
       // Drain unified zero-GC event ring buffer into VFX, Smart Director, & Audio!
@@ -529,11 +569,142 @@ export class NextGenMilitaryEngine {
     this.renderer.panCameraToWorld(wx, wz);
   }
 
+  private getTeamUnitCap(): number {
+    return Math.max(20, Math.floor((this.settings.maxActiveUnits || 400) * 0.5));
+  }
+
+  private getReserveCount(team: Team): number {
+    const q = team === 'red' ? this.redReserveQueue : this.blueReserveQueue;
+    let sum = 0;
+    for (let i = 0; i < q.length; i++) sum += q[i].count;
+    return sum;
+  }
+
+  private getTeamDeployInterval(team: Team): number {
+    // Destroying enemy barracks & supply depots visibly slows reserve reinforcement tempo!
+    const status = this.sim.getTeamBuildingStatus(team);
+    const infraScore = status.barracks * 1.0 + status.depots * 0.7;
+    if (infraScore >= 4.5) return 0.55;
+    if (infraScore >= 3.0) return 0.75;
+    if (infraScore >= 1.5) return 1.1;
+    if (infraScore > 0) return 1.55;
+    return 2.15;
+  }
+
+  private spawnWithTeamCap(
+    team: Team,
+    unit: UnitType,
+    requestedCount: number,
+    sender: string
+  ): { spawned: number; queued: number; squadId: number; x: number; y: number; z: number } {
+    const cap = this.getTeamUnitCap();
+    const alive = team === 'red' ? this.sim.redAlive : this.sim.blueAlive;
+    const room = Math.max(0, cap - alive);
+    const toSpawn = Math.min(requestedCount, room);
+    const spawned = toSpawn > 0 ? this.sim.spawnSquad(team, unit, toSpawn) : 0;
+    const queued = Math.max(0, requestedCount - spawned);
+    if (queued > 0) {
+      const q = team === 'red' ? this.redReserveQueue : this.blueReserveQueue;
+      q.push({ unit, count: queued, sender });
+    }
+    return {
+      spawned,
+      queued,
+      squadId: this.sim.lastSpawnSquadId,
+      x: this.sim.lastSpawnX,
+      y: this.sim.lastSpawnY,
+      z: this.sim.lastSpawnZ,
+    };
+  }
+
+  private drainReserves(dt: number): void {
+    const drainTeam = (team: Team, queue: ReserveOrder[], timer: number): number => {
+      if (queue.length === 0) return 0;
+      const alive = team === 'red' ? this.sim.redAlive : this.sim.blueAlive;
+      const cap = this.getTeamUnitCap();
+      if (alive >= cap) return 0;
+      const nextTimer = timer + dt;
+      const interval = this.getTeamDeployInterval(team);
+      if (nextTimer < interval) return nextTimer;
+
+      const order = queue[0];
+      const targetBatch = order.unit === 'infantry' || order.unit === 'rpg' ? 10 : 3;
+      const room = cap - alive;
+      // Wait briefly to release a crisp cohesive platoon row (instead of trickling 1-2 units!),
+      // unless queue holds fewer units or wait exceeded 2.8x interval.
+      const minNeeded = Math.min(order.count, targetBatch);
+      if (room < minNeeded && nextTimer < interval * 2.8) {
+        return nextTimer;
+      }
+      const deployNow = Math.min(order.count, targetBatch, room);
+      if (deployNow > 0) {
+        const actual = this.sim.spawnSquad(team, order.unit, deployNow);
+        order.count -= actual;
+        if (order.count <= 0) {
+          queue.shift();
+        }
+        if (actual > 0) {
+          this.renderer.notifyDirectorSpawn(team, order.unit, actual, `${order.sender} (احتياط)`, {
+            squadId: this.sim.lastSpawnSquadId,
+            x: this.sim.lastSpawnX,
+            y: this.sim.lastSpawnY,
+            z: this.sim.lastSpawnZ,
+          });
+        }
+      }
+      return 0;
+    };
+
+    this.redReserveTimer = drainTeam('red', this.redReserveQueue, this.redReserveTimer);
+    this.blueReserveTimer = drainTeam('blue', this.blueReserveQueue, this.blueReserveTimer);
+  }
+
+  private drainStaggeredWaves(dt: number): void {
+    if (this.staggeredWaves.length === 0) return;
+    for (let i = this.staggeredWaves.length - 1; i >= 0; i--) {
+      const wave = this.staggeredWaves[i];
+      wave.delayLeft -= dt;
+      if (wave.delayLeft > 0) continue;
+      this.staggeredWaves.splice(i, 1);
+
+      let totalSpawned = 0;
+      let totalQueued = 0;
+      let focus = { squadId: -1, x: 0, y: 0, z: 0 };
+      for (const entry of wave.units) {
+        const r = this.spawnWithTeamCap(wave.team, entry.unit, entry.count, wave.sender);
+        totalSpawned += r.spawned;
+        totalQueued += r.queued;
+        if (r.spawned > 0 && (entry.unit === wave.focusUnit || focus.squadId < 0)) {
+          focus = { squadId: r.squadId, x: r.x, y: r.y, z: r.z };
+        }
+      }
+      const teamAr = wave.team === 'red' ? 'الأحمر' : 'الأزرق';
+      const detail =
+        totalQueued > 0
+          ? `${totalSpawned} نزلوا + ${totalQueued} احتياط`
+          : `${totalSpawned} وحدة نزلت`;
+      this.feed.unshift({
+        id: this.nextFeedId++,
+        team: wave.team,
+        unit: wave.focusUnit,
+        count: totalSpawned,
+        sender: wave.sender,
+        text: `${wave.label} (${teamAr}): ${detail}`,
+        timestamp: Date.now(),
+        isMajor: true,
+      });
+      if (this.feed.length > 8) this.feed.length = 8;
+      if (totalSpawned > 0 && focus.squadId >= 0) {
+        this.renderer.notifyDirectorSpawn(wave.team, wave.focusUnit, totalSpawned, wave.sender, focus);
+      }
+    }
+  }
+
   // === Standard engine interface compatibility with App.tsx & TikTokBridgeAdapter ===
   public enqueueSpawn(cmd: SpawnCommand): void {
     const spec = UNIT_SPECS[cmd.unit];
-    const totalCount = Math.max(1, cmd.count * spec.spawnCount);
-    this.sim.spawnSquad(cmd.team, cmd.unit, totalCount);
+    const requestedCount = Math.max(1, cmd.count * spec.spawnCount);
+    const res = this.spawnWithTeamCap(cmd.team, cmd.unit, requestedCount, cmd.sender);
 
     const map = cmd.team === 'red' ? this.contribRed : this.contribBlue;
     const prev = map.get(cmd.sender) ?? { score: 0, avatarUrl: cmd.avatarUrl };
@@ -541,13 +712,20 @@ export class NextGenMilitaryEngine {
     if (cmd.avatarUrl) prev.avatarUrl = cmd.avatarUrl;
     map.set(cmd.sender, prev);
 
+    const feedText =
+      res.spawned === 0
+        ? `${cmd.sender}: ${res.queued}× ${spec.shortAr} في الاحتياط (المعركة ممتلئة)`
+        : res.queued > 0
+        ? `${cmd.sender} أنزل ${res.spawned}× ${spec.shortAr} (+${res.queued} احتياط)`
+        : `${cmd.sender} أنزل ${res.spawned}× ${spec.shortAr}`;
+
     this.feed.unshift({
       id: this.nextFeedId++,
       team: cmd.team,
       unit: cmd.unit,
-      count: totalCount,
+      count: res.spawned,
       sender: cmd.sender,
-      text: `${cmd.sender} أنزل ${totalCount}× ${spec.shortAr}`,
+      text: feedText,
       timestamp: Date.now(),
       isMajor: spec.coinWeight >= 40,
     });
@@ -564,7 +742,10 @@ export class NextGenMilitaryEngine {
         id: this.nextAlertId++,
         team: cmd.team,
         sender: cmd.sender,
-        unitLabel: `${totalCount}× ${spec.shortAr}`,
+        unitLabel:
+          res.queued > 0
+            ? `${res.spawned}× ${spec.shortAr} (+${res.queued} احتياط)`
+            : `${res.spawned}× ${spec.shortAr}`,
         giftName: cmd.giftName,
         avatarUrl: cmd.avatarUrl,
         expiresAt: Date.now() + 3400,
@@ -574,36 +755,78 @@ export class NextGenMilitaryEngine {
       this.audio.play('spawn');
     }
 
-    this.renderer.notifyDirectorSpawn(cmd.team, cmd.unit, totalCount, cmd.sender, {
-      squadId: this.sim.lastSpawnSquadId,
-      x: this.sim.lastSpawnX,
-      y: this.sim.lastSpawnY,
-      z: this.sim.lastSpawnZ,
-    });
+    if (res.spawned > 0) {
+      this.renderer.notifyDirectorSpawn(cmd.team, cmd.unit, res.spawned, cmd.sender, {
+        squadId: res.squadId,
+        x: res.x,
+        y: res.y,
+        z: res.z,
+      });
+    }
   }
 
   public triggerStressWave(team: Team): void {
     const teamAr = team === 'red' ? 'الأحمر' : 'الأزرق';
-    this.sim.spawnSquad(team, 'infantry', 40);
-    this.sim.spawnSquad(team, 'rpg', 12);
-    this.sim.spawnSquad(team, 'apc', 6);
-    this.sim.spawnSquad(team, 'tank', 6);
-    const focusSquadId = this.sim.lastSpawnSquadId;
-    const focusX = this.sim.lastSpawnX;
-    const focusY = this.sim.lastSpawnY;
-    const focusZ = this.sim.lastSpawnZ;
-    this.sim.spawnSquad(team, 'sam', 2);
-    this.sim.spawnSquad(team, 'artillery', 3);
-    this.sim.spawnSquad(team, 'heli', 3);
-    this.sim.spawnSquad(team, 'jet', 2);
 
+    // Organized 3-echelon staggered wave: vanguard immediate, armor +2.4s, air/artillery +4.8s
+    let wave1Spawned = 0;
+    let wave1Queued = 0;
+    let focus = { squadId: -1, x: 0, y: 0, z: 0 };
+    const wave1Units: { unit: UnitType; count: number }[] = [
+      { unit: 'infantry', count: 20 },
+      { unit: 'rpg', count: 6 },
+      { unit: 'apc', count: 3 },
+      { unit: 'tank', count: 3 },
+    ];
+    for (const entry of wave1Units) {
+      const r = this.spawnWithTeamCap(team, entry.unit, entry.count, 'هجوم شامل');
+      wave1Spawned += r.spawned;
+      wave1Queued += r.queued;
+      if (r.spawned > 0 && (entry.unit === 'tank' || focus.squadId < 0)) {
+        focus = { squadId: r.squadId, x: r.x, y: r.y, z: r.z };
+      }
+    }
+
+    this.staggeredWaves.push(
+      {
+        team,
+        delayLeft: 2.4,
+        sender: 'الموجة الثانية',
+        label: 'تعزيزات مدرّعة (النسق 2)',
+        focusUnit: 'tank',
+        units: [
+          { unit: 'infantry', count: 20 },
+          { unit: 'rpg', count: 6 },
+          { unit: 'apc', count: 3 },
+          { unit: 'tank', count: 3 },
+        ],
+      },
+      {
+        team,
+        delayLeft: 4.8,
+        sender: 'الدعم الجوي والمدفعي',
+        label: 'إسناد جوي ومدفعي (النسق 3)',
+        focusUnit: 'jet',
+        units: [
+          { unit: 'sam', count: 2 },
+          { unit: 'artillery', count: 3 },
+          { unit: 'heli', count: 3 },
+          { unit: 'jet', count: 2 },
+        ],
+      }
+    );
+
+    const w1Detail =
+      wave1Queued > 0
+        ? `نزل ${wave1Spawned} + ${wave1Queued} احتياط`
+        : `نزل ${wave1Spawned} وحدة`;
     this.feed.unshift({
       id: this.nextFeedId++,
       team,
       unit: 'tank',
-      count: 74,
+      count: wave1Spawned,
       sender: 'هجوم شامل',
-      text: `هجوم شامل للفريق ${teamAr}: 74 وحدة (مشاة، مدرعات، دبابات، دفاع جوي، طيران)!`,
+      text: `هجوم شامل ${teamAr} — النسق 1 (${w1Detail})، نسقان إضافيان في الطريق!`,
       timestamp: Date.now(),
       isMajor: true,
     });
@@ -613,16 +836,13 @@ export class NextGenMilitaryEngine {
       id: this.nextAlertId++,
       team,
       sender: `القيادة ${teamAr}`,
-      unitLabel: 'هجوم شامل (74 وحدة + طيران + دفاع جوي)',
+      unitLabel: `هجوم شامل على 3 موجات (${wave1Spawned} الآن + تعزيزات)`,
       expiresAt: Date.now() + 3800,
     };
     this.audio.play('mega_alert');
-    this.renderer.notifyDirectorSpawn(team, 'tank', 6, 'هجوم شامل', {
-      squadId: focusSquadId,
-      x: focusX,
-      y: focusY,
-      z: focusZ,
-    });
+    if (wave1Spawned > 0 && focus.squadId >= 0) {
+      this.renderer.notifyDirectorSpawn(team, 'tank', wave1Spawned, 'هجوم شامل', focus);
+    }
     this.emitHud();
   }
 
@@ -662,16 +882,38 @@ export class NextGenMilitaryEngine {
     this.prepCountdown = 0;
     this.sim.releaseFrontline();
     this.renderer.setStagingMode(false);
+    this.renderer.notifyBattleStart();
     this.audio.play('battle_start');
     this.emitHud();
   }
 
+  public setInitialArmyPreset(preset: InitialArmyPreset): void {
+    this.settings = { ...this.settings, initialArmyPreset: preset };
+    if (this.phase === 'LOBBY' || this.phase === 'PREP_STAGING') {
+      this.redReserveQueue = [];
+      this.blueReserveQueue = [];
+      this.staggeredWaves = [];
+      this.redReserveTimer = 0;
+      this.blueReserveTimer = 0;
+      this.sim.holdFrontline = true;
+      this.sim.seedInitialArmy(preset);
+      this.renderer.clearBattlefieldEffects();
+      this.emitHud();
+      this.emitTelemetry();
+    }
+  }
+
   public restartRound(autoPrep = false): void {
     this.benchActive = false;
+    this.redReserveQueue = [];
+    this.blueReserveQueue = [];
+    this.staggeredWaves = [];
+    this.redReserveTimer = 0;
+    this.blueReserveTimer = 0;
     this.stats.roundNumber++;
     this.callbacks.onStatsChange({ ...this.stats });
     this.roundSeconds = 0;
-    this.sim.seedInitialArmy();
+    this.sim.seedInitialArmy(this.settings.initialArmyPreset ?? 'small');
     this.lastDesperateTeam = null;
     this.activeMegaAlert = null;
     this.renderer.clearBattlefieldEffects();
@@ -714,6 +956,12 @@ export class NextGenMilitaryEngine {
     }
     const topRed = this.getTopContributors('red');
     const topBlue = this.getTopContributors('blue');
+    const redRes = this.getReserveCount('red');
+    const blueRes = this.getReserveCount('blue');
+    let waveQueued = 0;
+    for (let i = 0; i < this.staggeredWaves.length; i++) {
+      for (const u of this.staggeredWaves[i].units) waveQueued += u.count;
+    }
     this.callbacks.onHudUpdate({
       phase: this.phase,
       mapId: this.sim.mapId,
@@ -724,10 +972,12 @@ export class NextGenMilitaryEngine {
       blueBaseMaxHp: this.sim.blueBaseMaxHp,
       redUnits: this.sim.redAlive,
       blueUnits: this.sim.blueAlive,
-      redTotalUnits: this.sim.redAlive,
-      blueTotalUnits: this.sim.blueAlive,
-      redReserveCount: 0,
-      blueReserveCount: 0,
+      redTotalUnits: this.sim.redAlive + redRes,
+      blueTotalUnits: this.sim.blueAlive + blueRes,
+      redReserveCount: redRes,
+      blueReserveCount: blueRes,
+      redKills: this.sim.blueLosses,
+      blueKills: this.sim.redLosses,
       redWins: this.stats.redWins,
       blueWins: this.stats.blueWins,
       roundNumber: this.stats.roundNumber,
@@ -742,7 +992,7 @@ export class NextGenMilitaryEngine {
       topRed,
       topBlue,
       megaAlert: this.activeMegaAlert,
-      queueDepth: 0,
+      queueDepth: redRes + blueRes + waveQueued,
       feed: this.feed,
       activeViewerCount: this.callbacks.getViewerCount(),
       recentWinnerBanner: this.phase === 'VICTORY_COUNTDOWN',

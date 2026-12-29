@@ -268,6 +268,9 @@ export interface GiftTierRule {
   forceTeam?: 'auto' | Team;
 }
 
+export const BASE_MAX_HP = 12000;
+export type InitialArmyPreset = 'empty' | 'small' | 'medium';
+
 export interface GameSettings {
   wsUrl: string;
   adapterMode: AdapterMode;
@@ -280,6 +283,7 @@ export interface GameSettings {
   desperateDefense: boolean;
   roundRestartSeconds: number;
   prepSeconds: number;
+  initialArmyPreset: InitialArmyPreset;
   maxActiveUnits: number;
   volume: number;
   muted: boolean;
@@ -305,7 +309,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
   desperateDefense: true,
   roundRestartSeconds: 8,
   prepSeconds: 120,
-  maxActiveUnits: 260,
+  initialArmyPreset: 'small',
+  maxActiveUnits: 400,
   volume: 0.78,
   muted: false,
   musicVolume: 0.34,
@@ -391,6 +396,8 @@ export interface HudSnapshot {
   prepDuration: number;
   redReserveCount: number;
   blueReserveCount: number;
+  redKills?: number;
+  blueKills?: number;
   restartCountdown: number;
   winner: Team | null;
   desperateTeam: Team | null;

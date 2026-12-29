@@ -1060,6 +1060,41 @@ async function startServer() {
     }
   );
 
+  app.post(
+    '/api/assets/project-thumbnail/:slot',
+    express.raw({ type: ['image/webp', 'image/png', 'application/octet-stream'], limit: '2mb' }),
+    (req, res) => {
+      const slot = String(req.params.slot || '');
+      if (!VALID_ASSET_SLOTS.has(slot)) {
+        res.status(400).json({ error: 'اسم الخانة غير صالح' });
+        return;
+      }
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length < 32) {
+        res.status(400).json({ error: 'بيانات الصورة فارغة أو غير صالحة' });
+        return;
+      }
+      const isWebp =
+        buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buf.subarray(8, 12).toString('ascii') === 'WEBP';
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      if (!isWebp && !isPng) {
+        res.status(400).json({ error: 'صيغة الصورة يجب أن تكون WebP أو PNG' });
+        return;
+      }
+      ensureProjectDirs();
+      removeThumbFiles(slot);
+      const ext = isWebp ? 'webp' : 'png';
+      fs.writeFileSync(path.join(THUMBS_DIR, `${slot}.${ext}`), buf);
+      const manifest = readManifestFile();
+      if (manifest.slots[slot]) {
+        manifest.slots[slot].localThumbnailPath = `/thumbnails/${slot}.${ext}`;
+        writeManifestFile(manifest);
+      }
+      res.json({ ok: true, slot, localThumbnailPath: `/thumbnails/${slot}.${ext}` });
+    }
+  );
+
   app.post('/api/assets/project-meta', async (req, res) => {
     const body = req.body as Record<string, unknown>;
     const slot = String(body?.slot || '');
@@ -1094,6 +1129,9 @@ async function startServer() {
       } catch {
         // Non-fatal: keep remote thumbnail URL
       }
+    } else if (String(body.source || '') === 'upload') {
+      // Remove stale previous thumbnail (e.g., old plane image) when replacing with a local upload
+      removeThumbFiles(slot);
     }
 
     const glbExists = fs.existsSync(path.join(MODELS_DIR, `${slot}.glb`));
@@ -1144,9 +1182,22 @@ async function startServer() {
     res.json({ ok: true, slot });
   });
 
-  // Always serve dynamically saved project assets directly from disk (prevents Vite SPA fallback when HMR/watch is disabled)
-  app.use('/models', express.static(MODELS_DIR, { maxAge: '1d' }));
-  app.use('/thumbnails', express.static(THUMBS_DIR, { maxAge: '1d' }));
+  // Always serve dynamically saved project assets directly from disk with no stale cache
+  const noCacheStatic = {
+    maxAge: 0,
+    etag: true,
+    setHeaders: (res: express.Response) => {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    },
+  };
+  app.use('/models', express.static(MODELS_DIR, noCacheStatic));
+  app.use('/models', (_req, res) => {
+    res.status(404).json({ error: 'Model file not found' });
+  });
+  app.use('/thumbnails', express.static(THUMBS_DIR, noCacheStatic));
+  app.use('/thumbnails', (_req, res) => {
+    res.status(404).json({ error: 'Thumbnail file not found' });
+  });
   app.get('/assets-manifest.json', (_req, res) => {
     if (fs.existsSync(MANIFEST_PATH)) {
       res.sendFile(MANIFEST_PATH);

@@ -792,6 +792,23 @@ export class DestructionVfxSystem {
           const wreckScale = uType === 7 ? 12.5 : uType === 6 ? 10.5 : uType === 3 ? 9.5 : 7.8;
           this.addWreck(ev.x, ev.z, wreckScale, ev.auxA, mapId);
           this.spawnSparks(ev.x, ev.y + 2, ev.z, 10, 1.1);
+        } else {
+          // Visible infantry / RPG casualty puff + spark + small terrain scuff
+          this.spawnFlash(ev.x, ev.y + 2.2, ev.z, 7.5, 0.14);
+          this.spawnSparks(ev.x, ev.y + 2.0, ev.z, 4, 0.65);
+          this.spawnSmoke(
+            ev.x,
+            ev.y + 1.4,
+            ev.z,
+            3.2,
+            11.5,
+            1.65,
+            (Math.random() - 0.5) * 4,
+            7.5,
+            (Math.random() - 0.5) * 4,
+            0.12
+          );
+          this.addCrater(ev.x, ev.z, 5.2, mapId);
         }
         break;
       }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Plug, PlugZap, RotateCcw, Send, X } from 'lucide-react';
 import {
   AdapterMode,
@@ -78,6 +78,15 @@ export function SettingsModal({
   const [jsonInput, setJsonInput] = useState(SAMPLE_TIKFINITY_GIFT);
   const [testResult, setTestResult] = useState<{ ok: boolean; summary: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!open) return null;
 
@@ -108,7 +117,8 @@ export function SettingsModal({
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
     } catch {
       setCopied(false);
     }

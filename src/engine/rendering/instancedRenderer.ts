@@ -10,6 +10,8 @@ import {
   FLANK_SOUTH_Z,
   HQ_X,
   sampleTerrainHeight,
+  THEATER_D,
+  THEATER_W,
 } from '../simulation/theaterLayout';
 import {
   MAX_PROJECTILES,
@@ -30,6 +32,8 @@ export type NextGenCameraPreset =
   | 'director'
   | 'overview'
   | 'frontline'
+  | 'red_parade'
+  | 'blue_parade'
   | 'red_hq'
   | 'blue_hq'
   | 'red_defense_line'
@@ -37,16 +41,16 @@ export type NextGenCameraPreset =
   | 'north_flank'
   | 'south_flank';
 
-// Distance thresholds (squared) — balanced so real GLBs show cleanly near camera
-const LOD0_MAX_DIST_SQ_INF = 620 * 620;
-const LOD0_MAX_DIST_SQ_VEH = 980 * 980;
-const LOD1_MAX_DIST_SQ = 1950 * 1950;
+// Distance thresholds (squared) — balanced for 5600×3200m & heroic scale
+const LOD0_MAX_DIST_SQ_INF = 740 * 740;
+const LOD0_MAX_DIST_SQ_VEH = 1150 * 1150;
+const LOD1_MAX_DIST_SQ = 2600 * 2600;
 
-// Lean hero GLB LOD0 caps keep FPS silky smooth even with 19k-tri models
-const MAX_HIGHPOLY_LOD0_TOTAL_HW = 36; // ~680k max hero tris on real GPUs
-const MAX_HIGHPOLY_LOD0_TOTAL_SW = 18; // ~340k max hero tris on software WebGL
-const MAX_HIGHPOLY_LOD0_PER_TYPE_HW = 14;
-const MAX_HIGHPOLY_LOD0_PER_TYPE_SW = 6;
+// Generous hero GLB LOD0 caps so full 40-soldier squads render as real 3D soldiers!
+const MAX_HIGHPOLY_LOD0_TOTAL_HW = 96;
+const MAX_HIGHPOLY_LOD0_TOTAL_SW = 32;
+const MAX_HIGHPOLY_LOD0_PER_TYPE_HW = 48;
+const MAX_HIGHPOLY_LOD0_PER_TYPE_SW = 16;
 
 const DIRECTOR_PRIORITY: Record<UnitType, number> = {
   infantry: 10,
@@ -59,8 +63,13 @@ const DIRECTOR_PRIORITY: Record<UnitType, number> = {
   jet: 60,
 };
 
+const MAX_SHOT_QUEUE = 8;
+
+export type DirectorCameraStyle = 'hero_low' | 'side_track' | 'orbit' | 'high_tactical';
+
 interface DirectorShot {
   kind: 'spawn' | 'destruction' | 'intercept' | 'hq' | 'anticipation' | 'objective';
+  style?: DirectorCameraStyle;
   teamCode: number;
   typeIdx: number;
   squadId: number;
@@ -80,12 +89,14 @@ interface DirectorShot {
 // Pre-allocated zero-GC math scratch objects
 const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
+const _quatPitch = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
 const _mat4 = new THREE.Matrix4();
 const _up = new THREE.Vector3(0, 1, 0);
+const _zAxis = new THREE.Vector3(0, 0, 1);
 const _projScreenMatrix = new THREE.Matrix4();
 const _frustum = new THREE.Frustum();
-const _sphere = new THREE.Sphere(new THREE.Vector3(), 22);
+const _sphere = new THREE.Sphere(new THREE.Vector3(), 34);
 const _shakeVec = new THREE.Vector3();
 
 const _colWhite = new THREE.Color(0xffffff);
@@ -99,12 +110,12 @@ const _colHit = new THREE.Color(0xffffff);
 const _colProjRed = new THREE.Color(0xff9b54);
 const _colProjBlue = new THREE.Color(0x7dd3fc);
 
-// Zero-GC firefight heatmap grid (16 x 10 cells covering 4000m x 2400m)
+// Zero-GC firefight heatmap grid (16 x 10 cells covering full 5600m x 3200m theater)
 const HEAT_COLS = 16;
 const HEAT_ROWS = 10;
 const HEAT_CELLS = HEAT_COLS * HEAT_ROWS;
-const HEAT_W = 4000;
-const HEAT_D = 2400;
+const HEAT_W = THEATER_W;
+const HEAT_D = THEATER_D;
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -168,6 +179,7 @@ export class InstancedBattleRenderer {
   private dirOrbitAngle = 0.4;
   private dirManualPauseUntil = 0;
   private dirActiveShot: DirectorShot | null = null;
+  private readonly dirShotQueue: DirectorShot[] = [];
   private dirResumeHotX = 0;
   private dirResumeHotZ = 0;
   private dirResumeAngle = 0.4;
@@ -176,18 +188,26 @@ export class InstancedBattleRenderer {
   private lastDirectorLabelSent: string | null = null;
   private hotClusterX = 0;
   private hotClusterZ = 0;
+  private hotClusterRadius = 110;
   private hotClusterCell = -1;
   private hotClusterTimer = 0;
+  private dirLastGrandAt = 18;
+  private dirGrandUntil = 0;
   private stagingMode = false;
   private stagingTimer = 0;
-  private stagingSide: 'red' | 'blue' = 'red';
+  private stagingPhase = 0; // 0 Red HQ, 1 Red Parade, 2 Blue HQ, 3 Blue Parade, 4 Grand Face-Off
+  private battleStartRolloutUntil = -1;
+  private battleStartStartedAt = -1;
   private shadowFrameCounter = 0;
   private adaptiveLod0Budget = MAX_HIGHPOLY_LOD0_TOTAL_HW;
   private onDirectorLabel?: (label: string | null) => void;
   private onWebglLost?: () => void;
 
-  // Resize observer
+  // Resize observer (rAF-debounced to prevent ResizeObserver loop errors)
   private readonly resizeObserver: ResizeObserver;
+  private resizeRafId = 0;
+  private lastResizeW = 0;
+  private lastResizeH = 0;
   private readonly contextLostHandler: (e: Event) => void;
 
   // Telemetry state
@@ -259,16 +279,17 @@ export class InstancedBattleRenderer {
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    this.camera = new THREE.PerspectiveCamera(46, w / h, 4, 9500);
-    // Start right on the frontline action where real GLB soldiers & tanks shine!
-    this.camera.position.set(0, 175, 340);
+    // Cinematic telephoto broadcast FOV (42°) makes armored formations look heroic & massive!
+    this.camera = new THREE.PerspectiveCamera(42, w / h, 4, 14000);
+    // Start right on the frontline action where heroic soldiers & tanks fill the frame!
+    this.camera.position.set(0, 155, 290);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.06;
     this.controls.maxPolarAngle = Math.PI * 0.47;
-    this.controls.minDistance = 42;
-    this.controls.maxDistance = 3600;
+    this.controls.minDistance = 24;
+    this.controls.maxDistance = 4800;
     this.controls.target.set(0, 12, 0);
     this.controls.update();
     this.controls.addEventListener('start', () => {
@@ -285,19 +306,20 @@ export class InstancedBattleRenderer {
     this.scene.add(this.hemiLight);
 
     this.keyLight = new THREE.DirectionalLight(0xfff4e0, 2.45);
-    this.keyLight.position.set(950, 1450, 780);
+    this.keyLight.position.set(1300, 1950, 1080);
     this.keyLight.castShadow = !this.isSoftwareGl;
     this.keyLight.shadow.mapSize.set(1024, 1024);
-    const sc = 1400;
+    const sc = 900;
     this.keyLight.shadow.camera.left = -sc;
     this.keyLight.shadow.camera.right = sc;
     this.keyLight.shadow.camera.top = sc;
     this.keyLight.shadow.camera.bottom = -sc;
     this.keyLight.shadow.camera.near = 200;
-    this.keyLight.shadow.camera.far = 4200;
+    this.keyLight.shadow.camera.far = 5200;
     this.keyLight.shadow.bias = -0.0005;
     this.keyLight.shadow.normalBias = 0.04;
     this.scene.add(this.keyLight);
+    this.scene.add(this.keyLight.target);
 
     this.rimLight = new THREE.DirectionalLight(0x88b4e8, 0.85);
     this.rimLight.position.set(-1100, 620, -900);
@@ -408,7 +430,13 @@ export class InstancedBattleRenderer {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.resizeRafId) return;
+      this.resizeRafId = requestAnimationFrame(() => {
+        this.resizeRafId = 0;
+        this.handleResize();
+      });
+    });
     this.resizeObserver.observe(mount);
     this.emitDirectorLabel('المخرج الذكي: متابعة الجبهة');
   }
@@ -484,10 +512,11 @@ export class InstancedBattleRenderer {
     if (this.stagingMode === active) return;
     this.stagingMode = active;
     this.stagingTimer = 0;
-    this.stagingSide = 'red';
+    this.stagingPhase = 0;
     if (active) {
+      this.battleStartRolloutUntil = -1;
       this.dirActiveShot = null;
-      this.emitDirectorLabel('مرحلة تجميع الجيوش: استعراض المعسكرات');
+      this.emitDirectorLabel('استعراض القواعد: مقر القيادة الأحمر');
     } else {
       this.emitDirectorLabel('المخرج الذكي: تركيز على أعنف اشتباك');
     }
@@ -615,16 +644,52 @@ export class InstancedBattleRenderer {
     }
   }
 
-  private tryTriggerDirectorShot(shot: DirectorShot): void {
-    const now = this.dirElapsed;
-    if (this.dirActiveShot) {
-      const heldLongEnough = now - this.dirActiveShot.startedAt >= this.dirActiveShot.minHold;
-      // Fresh viewer spawns always preempt passive destruction/anticipation shots cleanly!
-      const isFreshSpawn = shot.kind === 'spawn';
-      if (!isFreshSpawn && shot.priority <= this.dirActiveShot.priority && !heldLongEnough) {
+  private enqueueDirectorShot(shot: DirectorShot): void {
+    // Keep highest-drama moments if queue is full, never lose recent viewer spawns!
+    if (this.dirShotQueue.length >= MAX_SHOT_QUEUE) {
+      let lowestIdx = 0;
+      for (let i = 1; i < this.dirShotQueue.length; i++) {
+        if (this.dirShotQueue[i].priority < this.dirShotQueue[lowestIdx].priority) {
+          lowestIdx = i;
+        }
+      }
+      if (shot.priority >= this.dirShotQueue[lowestIdx].priority) {
+        this.dirShotQueue.splice(lowestIdx, 1);
+      } else {
         return;
       }
-      if (isFreshSpawn && this.dirActiveShot.kind === 'spawn' && now - this.dirActiveShot.startedAt < 0.75 && shot.priority < this.dirActiveShot.priority) {
+    }
+    this.dirShotQueue.push(shot);
+    this.dirShotQueue.sort((a, b) => b.priority - a.priority);
+  }
+
+  private tryTriggerDirectorShot(shot: DirectorShot): void {
+    const now = this.dirElapsed;
+    if (!shot.style) {
+      shot.style =
+        shot.kind === 'spawn'
+          ? shot.typeIdx <= 1
+            ? 'hero_low'
+            : shot.typeIdx === 7
+            ? 'side_track'
+            : 'orbit'
+          : shot.kind === 'intercept'
+          ? 'side_track'
+          : shot.kind === 'hq' || shot.kind === 'destruction'
+          ? 'orbit'
+          : 'high_tactical';
+    }
+
+    if (this.dirActiveShot) {
+      const heldLongEnough = now - this.dirActiveShot.startedAt >= this.dirActiveShot.minHold;
+      const isFreshSpawn = shot.kind === 'spawn';
+      // Rapid consecutive spawns queue cleanly instead of getting dropped or causing jarring cuts!
+      if (isFreshSpawn && this.dirActiveShot.kind === 'spawn' && !heldLongEnough) {
+        this.enqueueDirectorShot(shot);
+        return;
+      }
+      if (!isFreshSpawn && shot.priority <= this.dirActiveShot.priority && !heldLongEnough) {
+        if (shot.priority >= 64) this.enqueueDirectorShot(shot);
         return;
       }
     } else {
@@ -669,12 +734,13 @@ export class InstancedBattleRenderer {
       unit === 'tank' || unit === 'artillery' || unit === 'sam' || unit === 'heli' || unit === 'jet';
     this.vfx.spawnArrivalPulse(fx, fy, fz, isHeavySpawn);
 
-    // Fresh user/viewer spawns get high priority so Infantry & SAM ALWAYS get immediate quick screen time!
+    // Snappy broadcast cut durations so Director catches every new row marching out of base
+    // AND snaps quickly back to the hottest firefight so viewers see who needs backup!
     const basePri = DIRECTOR_PRIORITY[unit];
     const spawnPriority = Math.max(66, basePri + 42);
     const duration =
-      unit === 'jet' ? 4.2 : unit === 'heli' ? 3.4 : unit === 'sam' || unit === 'artillery' ? 2.8 : unit === 'tank' || unit === 'apc' ? 2.6 : 2.2;
-    const minHold = unit === 'jet' ? 1.6 : 1.15;
+      unit === 'jet' ? 3.0 : unit === 'heli' ? 2.4 : unit === 'sam' || unit === 'artillery' || unit === 'tank' || unit === 'apc' ? 2.0 : 1.6;
+    const minHold = unit === 'jet' ? 1.25 : unit === 'heli' || unit === 'sam' || unit === 'artillery' || unit === 'tank' || unit === 'apc' ? 1.0 : 0.9;
 
     this.tryTriggerDirectorShot({
       kind: 'spawn',
@@ -695,6 +761,15 @@ export class InstancedBattleRenderer {
     });
   }
 
+  public notifyBattleStart(): void {
+    this.stagingMode = false;
+    this.dirActiveShot = null;
+    this.battleStartStartedAt = this.dirElapsed;
+    this.battleStartRolloutUntil = this.dirElapsed + 5.2;
+    this.vfx.spawnArrivalPulse(-1860, sampleTerrainHeight(-1860, 0, this.currentMapId), 0, true);
+    this.vfx.spawnArrivalPulse(1860, sampleTerrainHeight(1860, 0, this.currentMapId), 0, true);
+  }
+
   public setCameraPreset(preset: NextGenCameraPreset): void {
     this.activePreset = preset;
     this.dirManualPauseUntil = 0;
@@ -711,35 +786,43 @@ export class InstancedBattleRenderer {
 
     switch (preset) {
       case 'overview':
-        this.camGoalPos = new THREE.Vector3(0, 1080, 1520);
+        this.camGoalPos = new THREE.Vector3(0, 1480, 2050);
         this.camGoalTarget = new THREE.Vector3(0, 0, 0);
         break;
       case 'frontline':
-        this.camGoalPos = new THREE.Vector3(0, 185, 360);
+        this.camGoalPos = new THREE.Vector3(0, 155, 290);
         this.camGoalTarget = new THREE.Vector3(this.hotClusterX * 0.6, 8, this.hotClusterZ * 0.6);
         break;
+      case 'red_parade':
+        this.camGoalPos = new THREE.Vector3(-1640, 118, 250);
+        this.camGoalTarget = new THREE.Vector3(-1910, 14, 0);
+        break;
+      case 'blue_parade':
+        this.camGoalPos = new THREE.Vector3(1640, 118, 250);
+        this.camGoalTarget = new THREE.Vector3(1910, 14, 0);
+        break;
       case 'red_hq':
-        this.camGoalPos = new THREE.Vector3(-HQ_X - 240, 220, 320);
+        this.camGoalPos = new THREE.Vector3(-HQ_X - 260, 210, 310);
         this.camGoalTarget = new THREE.Vector3(-HQ_X + 120, 10, 0);
         break;
       case 'blue_hq':
-        this.camGoalPos = new THREE.Vector3(HQ_X + 240, 220, 320);
+        this.camGoalPos = new THREE.Vector3(HQ_X + 260, 210, 310);
         this.camGoalTarget = new THREE.Vector3(HQ_X - 120, 10, 0);
         break;
       case 'red_defense_line':
-        this.camGoalPos = new THREE.Vector3(-DEFENSE_LINE_1_X - 180, 170, 340);
+        this.camGoalPos = new THREE.Vector3(-DEFENSE_LINE_1_X - 190, 165, 320);
         this.camGoalTarget = new THREE.Vector3(-DEFENSE_LINE_1_X + 120, 6, 0);
         break;
       case 'blue_defense_line':
-        this.camGoalPos = new THREE.Vector3(DEFENSE_LINE_1_X + 180, 170, 340);
+        this.camGoalPos = new THREE.Vector3(DEFENSE_LINE_1_X + 190, 165, 320);
         this.camGoalTarget = new THREE.Vector3(DEFENSE_LINE_1_X - 120, 6, 0);
         break;
       case 'north_flank':
-        this.camGoalPos = new THREE.Vector3(0, 210, FLANK_NORTH_Z - 340);
+        this.camGoalPos = new THREE.Vector3(0, 205, FLANK_NORTH_Z - 340);
         this.camGoalTarget = new THREE.Vector3(0, 8, FLANK_NORTH_Z);
         break;
       case 'south_flank':
-        this.camGoalPos = new THREE.Vector3(0, 210, FLANK_SOUTH_Z + 340);
+        this.camGoalPos = new THREE.Vector3(0, 205, FLANK_SOUTH_Z + 340);
         this.camGoalTarget = new THREE.Vector3(0, 8, FLANK_SOUTH_Z);
         break;
     }
@@ -761,6 +844,9 @@ export class InstancedBattleRenderer {
   public handleResize(): void {
     const w = Math.max(1, this.mount.clientWidth);
     const h = Math.max(1, this.mount.clientHeight);
+    if (w === this.lastResizeW && h === this.lastResizeH) return;
+    this.lastResizeW = w;
+    this.lastResizeH = h;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
@@ -817,13 +903,32 @@ export class InstancedBattleRenderer {
       const tz = this.heatSumZ[bestIdx] / this.heatScore[bestIdx];
       this.hotClusterX += (tx - this.hotClusterX) * 0.25;
       this.hotClusterZ += (tz - this.hotClusterZ) * 0.25;
+
+      // Measure live bounding spread of active units around the hottest cell for Breathing Auto-Zoom
+      let spreadSum = 0;
+      let spreadCount = 0;
+      const cellW = HEAT_W / HEAT_COLS;
+      const cellD = HEAT_D / HEAT_ROWS;
+      const spanR = Math.max(cellW, cellD) * 0.9;
+      for (let i = 0; i < sim.highWaterMark; i++) {
+        if (!sim.alive[i]) continue;
+        const d = Math.hypot(sim.posX[i] - tx, sim.posZ[i] - tz);
+        if (d < spanR) {
+          spreadSum += d;
+          spreadCount++;
+        }
+      }
+      if (spreadCount > 0) {
+        const targetR = Math.max(60, Math.min(260, (spreadSum / spreadCount) * 1.6));
+        this.hotClusterRadius += (targetR - this.hotClusterRadius) * 0.3;
+      }
     }
   }
 
   private updateDirectorCamera(sim: MilitarySimulation, dt: number): void {
     this.dirElapsed += dt;
     this.hotClusterTimer += dt;
-    if (this.hotClusterTimer >= 0.35) {
+    if (this.hotClusterTimer >= 0.2) {
       this.hotClusterTimer = 0;
       this.updateHotspot(sim);
     }
@@ -834,19 +939,34 @@ export class InstancedBattleRenderer {
     // Aspect compensation so 9:16 TikTok vertical frame keeps squads cleanly framed
     const aspectScale = this.camera.aspect < 1.0 ? 1.32 : 1.0;
 
-    // 1. Active Smart Director Shot (spawn exact-squad cut, air intercept, destruction, HQ, anticipation, objective)
+    // 1. Active Smart Director Shot (with Drama-Scored Shot Queue + Resume Stack)
     if (this.dirActiveShot) {
       const shot = this.dirActiveShot;
-      if (this.dirElapsed - shot.startedAt >= shot.duration) {
-        this.dirActiveShot = null;
-        // Pop back to previous active firefight from Resume Stack!
-        if (this.dirHasResume) {
-          this.hotClusterX = this.hotClusterX * 0.45 + this.dirResumeHotX * 0.55;
-          this.hotClusterZ = this.hotClusterZ * 0.45 + this.dirResumeHotZ * 0.55;
-          this.dirOrbitAngle = this.dirResumeAngle;
-          this.dirHasResume = false;
+      // Shorten active shot slightly when queued shots are waiting so broadcast stays snappy!
+      const effectiveDuration =
+        this.dirShotQueue.length > 0 ? Math.min(shot.duration, Math.max(shot.minHold, 1.85)) : shot.duration;
+      if (this.dirElapsed - shot.startedAt >= effectiveDuration) {
+        const nextShot = this.dirShotQueue.shift() ?? null;
+        if (nextShot) {
+          nextShot.startedAt = this.dirElapsed;
+          nextShot.needsSnap = true;
+          this.dirActiveShot = nextShot;
+          this.dirLastCutAt = this.dirElapsed;
+        } else {
+          this.dirActiveShot = null;
+          // Pop back to previous active firefight from Resume Stack!
+          if (this.dirHasResume) {
+            this.hotClusterX = this.hotClusterX * 0.45 + this.dirResumeHotX * 0.55;
+            this.hotClusterZ = this.hotClusterZ * 0.45 + this.dirResumeHotZ * 0.55;
+            this.dirOrbitAngle = this.dirResumeAngle;
+            this.dirHasResume = false;
+          }
         }
-      } else {
+      }
+    }
+    if (this.dirActiveShot) {
+      const shot = this.dirActiveShot;
+      {
         let tx = shot.focusX;
         let ty = shot.focusY;
         let tz = shot.focusZ;
@@ -892,19 +1012,57 @@ export class InstancedBattleRenderer {
 
         if (shot.kind === 'spawn') {
           const isJetShot = shot.typeIdx === 7;
-          const lookAhead = isJetShot ? 45 : 14;
-          dist = (isJetShot ? 148 : isAir ? 128 : shot.typeIdx >= 2 ? 108 : 78) * aspectScale;
-          height = (isJetShot ? 52 : isAir ? 52 : shot.typeIdx >= 2 ? 48 : 34) * aspectScale;
+          const style = shot.style ?? 'orbit';
+          const lookAhead = isJetShot ? 52 : style === 'hero_low' ? 16 : 14;
+          const baseDist = isJetShot
+            ? 155
+            : isAir
+            ? 115
+            : shot.typeIdx >= 2
+            ? style === 'hero_low'
+              ? 88
+              : 112
+            : style === 'hero_low'
+            ? 56
+            : 72;
+          const baseHeight = isJetShot
+            ? 50
+            : isAir
+            ? 44
+            : style === 'hero_low'
+            ? shot.typeIdx >= 2
+              ? 30
+              : 22
+            : shot.typeIdx >= 2
+            ? 46
+            : 28;
+          const ang = shot.orbitBase + (this.dirElapsed - shot.startedAt) * (style === 'orbit' ? 0.34 : 0.14);
+          dist = baseDist * aspectScale;
+          height = baseHeight * aspectScale;
           this.dirGoalTarget.set(
             shot.focusX + fwdX * lookAhead,
-            shot.focusY + (isAir ? -2 : 7),
+            shot.focusY + (isAir ? -2 : style === 'hero_low' ? 6 : 7),
             shot.focusZ + fwdZ * lookAhead
           );
-          this.dirGoalPos.set(
-            shot.focusX - fwdX * dist * 0.68 + rightX * dist * 0.72,
-            Math.max(sampleTerrainHeight(shot.focusX, shot.focusZ, this.currentMapId) + 20, shot.focusY + height),
-            shot.focusZ - fwdZ * dist * 0.68 + rightZ * dist * 0.72
-          );
+          if (style === 'side_track') {
+            this.dirGoalPos.set(
+              shot.focusX - fwdX * dist * 0.35 + rightX * dist * 0.92,
+              Math.max(sampleTerrainHeight(shot.focusX, shot.focusZ, this.currentMapId) + 20, shot.focusY + height),
+              shot.focusZ - fwdZ * dist * 0.35 + rightZ * dist * 0.92
+            );
+          } else if (style === 'orbit') {
+            this.dirGoalPos.set(
+              shot.focusX + Math.sin(ang) * dist,
+              Math.max(sampleTerrainHeight(shot.focusX, shot.focusZ, this.currentMapId) + 22, shot.focusY + height),
+              shot.focusZ + Math.cos(ang) * dist
+            );
+          } else {
+            this.dirGoalPos.set(
+              shot.focusX - fwdX * dist * 0.68 + rightX * dist * 0.66,
+              Math.max(sampleTerrainHeight(shot.focusX, shot.focusZ, this.currentMapId) + 18, shot.focusY + height),
+              shot.focusZ - fwdZ * dist * 0.68 + rightZ * dist * 0.66
+            );
+          }
         } else if (shot.kind === 'intercept') {
           const ang = shot.orbitBase + (this.dirElapsed - shot.startedAt) * 0.55;
           dist = 148 * aspectScale;
@@ -961,38 +1119,118 @@ export class InstancedBattleRenderer {
       }
     }
 
-    // 2. Staging mode (LOBBY / PREP_STAGING): alternate showcase sweep across Red & Blue camps
-    if (this.stagingMode) {
-      this.stagingTimer += dt;
-      if (this.stagingTimer >= 6.0) {
-        this.stagingTimer = 0;
-        this.stagingSide = this.stagingSide === 'red' ? 'blue' : 'red';
-      }
-      const sideX = this.stagingSide === 'red' ? -440 : 440;
-      const swayZ = Math.sin(this.dirElapsed * 0.22) * 140;
-      const gy = sampleTerrainHeight(sideX, 0, this.currentMapId);
-      this.dirGoalTarget.set(sideX * 0.85, gy + 12, 0);
+    // 1.5. Dual-Army Battle-Start Rollout Choreography (5.2s hero launch sequence!)
+    if (this.dirElapsed < this.battleStartRolloutUntil) {
+      const t = this.dirElapsed - this.battleStartStartedAt;
+      const isRed = t < 2.6;
+      const dir = isRed ? -1 : 1;
+      const localT = isRed ? t : t - 2.6;
+      const marchX = dir * (1880 - localT * 75);
+      const gy = sampleTerrainHeight(marchX, 0, this.currentMapId);
+      this.dirGoalTarget.set(marchX - dir * 130, gy + 12, 0);
       this.dirGoalPos.set(
-        sideX + (this.stagingSide === 'red' ? -240 : 240),
-        gy + 165 * aspectScale,
-        340 * aspectScale + swayZ
+        marchX + dir * 210,
+        gy + 92 * aspectScale,
+        195 * aspectScale
       );
       this.emitDirectorLabel(
-        this.stagingSide === 'red'
-          ? 'تجميع الجيش: استعراض المعسكر الأحمر'
-          : 'تجميع الجيش: استعراض المعسكر الأزرق'
+        isRed
+          ? 'انطلاق المعركة: خروج الجيش الأحمر!'
+          : 'انطلاق المعركة: خروج الجيش الأزرق!'
       );
-      const ks = 1 - Math.exp(-2.4 * dt);
+      if (Math.abs(localT) < dt * 1.5) {
+        this.camera.position.copy(this.dirGoalPos);
+        this.controls.target.copy(this.dirGoalTarget);
+      } else {
+        const kb = 1 - Math.exp(-3.4 * dt);
+        this.camera.position.lerp(this.dirGoalPos, kb);
+        this.controls.target.lerp(this.dirGoalTarget, kb);
+      }
+      return;
+    }
+
+    // 2. 5-Phase Staged Pre-Battle Opening Tour (LOBBY / PREP_STAGING):
+    //    0: Red HQ -> 1: Red Parade Flyby -> 2: Blue HQ -> 3: Blue Parade Flyby -> 4: Grand Face-Off
+    if (this.stagingMode) {
+      if (sim.activeUnits === 0) {
+        const ang = this.dirElapsed * 0.14;
+        this.dirGoalTarget.set(0, 14, 0);
+        this.dirGoalPos.set(Math.sin(ang) * 1450, 560 * aspectScale, Math.cos(ang) * 1120);
+        this.emitDirectorLabel('بانتظار إنزال أولى القوات من المشاهدين');
+        const ke = 1 - Math.exp(-2.0 * dt);
+        this.camera.position.lerp(this.dirGoalPos, ke);
+        this.controls.target.lerp(this.dirGoalTarget, ke);
+        return;
+      }
+      this.stagingTimer += dt;
+      const durations = [4.2, 4.6, 4.2, 4.6, 4.8];
+      if (this.stagingTimer >= durations[this.stagingPhase]) {
+        this.stagingTimer = 0;
+        this.stagingPhase = (this.stagingPhase + 1) % 5;
+      }
+      const p = this.stagingTimer / durations[this.stagingPhase];
+
+      if (this.stagingPhase === 0) {
+        const gy = sampleTerrainHeight(-HQ_X, 0, this.currentMapId);
+        this.dirGoalTarget.set(-HQ_X + 120, gy + 18, 0);
+        this.dirGoalPos.set(-HQ_X - 240, gy + 195 * aspectScale, 320 * (1 - p * 0.55) * aspectScale);
+        this.emitDirectorLabel('استعراض القواعد: مقر القيادة الأحمر');
+      } else if (this.stagingPhase === 1) {
+        const gy = sampleTerrainHeight(-1910, 0, this.currentMapId);
+        this.dirGoalTarget.set(-1880, gy + 10, (p - 0.5) * 120);
+        this.dirGoalPos.set(-1640, gy + 86 * aspectScale, (260 - p * 520) * aspectScale);
+        this.emitDirectorLabel('تجميع الجيش الأحمر: الصفوف جاهزة للانطلاق');
+      } else if (this.stagingPhase === 2) {
+        const gy = sampleTerrainHeight(HQ_X, 0, this.currentMapId);
+        this.dirGoalTarget.set(HQ_X - 120, gy + 18, 0);
+        this.dirGoalPos.set(HQ_X + 240, gy + 195 * aspectScale, 320 * (1 - p * 0.55) * aspectScale);
+        this.emitDirectorLabel('استعراض القواعد: مقر القيادة الأزرق');
+      } else if (this.stagingPhase === 3) {
+        const gy = sampleTerrainHeight(1910, 0, this.currentMapId);
+        this.dirGoalTarget.set(1880, gy + 10, (p - 0.5) * 120);
+        this.dirGoalPos.set(1640, gy + 86 * aspectScale, (260 - p * 520) * aspectScale);
+        this.emitDirectorLabel('تجميع الجيش الأزرق: الصفوف جاهزة للانطلاق');
+      } else {
+        const ang = (p - 0.5) * 0.55;
+        this.dirGoalTarget.set(0, 12, 0);
+        this.dirGoalPos.set(Math.sin(ang) * 900, 1380 * aspectScale, 2050 * aspectScale);
+        this.emitDirectorLabel('الاستعداد الكامل: الجيشان في مواجهة بعضهما');
+      }
+      const ks = 1 - Math.exp(-2.6 * dt);
       this.camera.position.lerp(this.dirGoalPos, ks);
       this.controls.target.lerp(this.dirGoalTarget, ks);
       return;
     }
 
-    // 3. Default Smart Broadcast mode: orbit dynamically over the hottest firefight
-    //    close enough (~210–290m) that REAL GLB soldiers & tanks fill the frame clearly!
+    // 3. Breathing 3-Tier Dynamic Broadcast Mode:
+    //    Periodic Grand Establishing Sweep every ~38s showing the full 5600×3200m warzone,
+    //    otherwise tight dynamic duel orbit auto-zooming with live firefight cluster radius!
+    if (this.dirElapsed - this.dirLastGrandAt >= 38 && sim.activeUnits > 0) {
+      this.dirLastGrandAt = this.dirElapsed;
+      this.dirGrandUntil = this.dirElapsed + 3.2;
+    }
+
+    if (this.dirElapsed < this.dirGrandUntil) {
+      this.dirOrbitAngle += dt * 0.08;
+      const grandDist = 660 * aspectScale;
+      const grandH = 380 * aspectScale;
+      this.dirGoalTarget.set(this.hotClusterX * 0.35, 16, this.hotClusterZ * 0.35);
+      this.dirGoalPos.set(
+        this.hotClusterX * 0.35 + Math.sin(this.dirOrbitAngle) * grandDist,
+        grandH,
+        this.hotClusterZ * 0.35 + Math.cos(this.dirOrbitAngle) * grandDist * 0.82
+      );
+      this.emitDirectorLabel('المخرج الذكي: لقطة استراتيجية شاملة للمسرح');
+      const kg = 1 - Math.exp(-1.9 * dt);
+      this.camera.position.lerp(this.dirGoalPos, kg);
+      this.controls.target.lerp(this.dirGoalTarget, kg);
+      return;
+    }
+
     this.dirOrbitAngle += dt * 0.14;
-    const radius = (225 + Math.sin(this.dirOrbitAngle * 0.85) * 45) * aspectScale;
-    const height = (128 + Math.sin(this.dirOrbitAngle * 1.15) * 24) * aspectScale;
+    const baseRadius = Math.max(120, Math.min(245, 95 + this.hotClusterRadius * 1.15));
+    const radius = (baseRadius + Math.sin(this.dirOrbitAngle * 0.78) * 18) * aspectScale;
+    const height = radius * 0.52;
     const hx = this.hotClusterX;
     const hz = this.hotClusterZ;
     const groundY = sampleTerrainHeight(hx, hz, this.currentMapId);
@@ -1001,7 +1239,7 @@ export class InstancedBattleRenderer {
     const gx = hx + Math.sin(this.dirOrbitAngle) * radius;
     const gz = hz + Math.cos(this.dirOrbitAngle) * radius * 0.86;
     const camGround = sampleTerrainHeight(gx, gz, this.currentMapId);
-    this.dirGoalPos.set(gx, Math.max(camGround + 28, groundY + height), gz);
+    this.dirGoalPos.set(gx, Math.max(camGround + 26, groundY + height), gz);
 
     this.emitDirectorLabel('المخرج الذكي: تركيز على أعنف اشتباك');
     const k = 1 - Math.exp(-2.6 * dt);
@@ -1059,7 +1297,7 @@ export class InstancedBattleRenderer {
     let totalHighPolyLod0Used = 0;
     const maxTotalHpLod0 = this.isSoftwareGl
       ? MAX_HIGHPOLY_LOD0_TOTAL_SW
-      : Math.max(20, Math.min(MAX_HIGHPOLY_LOD0_TOTAL_HW, this.adaptiveLod0Budget));
+      : Math.max(36, Math.min(MAX_HIGHPOLY_LOD0_TOTAL_HW, this.adaptiveLod0Budget));
     const maxTypeHpLod0 = this.isSoftwareGl ? MAX_HIGHPOLY_LOD0_PER_TYPE_SW : MAX_HIGHPOLY_LOD0_PER_TYPE_HW;
 
     let lod0Total = 0;
@@ -1203,6 +1441,10 @@ export class InstancedBattleRenderer {
       _pos.set(px, py + bobY, pz);
       const yawOff = lod === 0 && visual.isRealGlb ? this.assets.getYawOffsetRad(uType) : 0;
       _quat.setFromAxisAngle(_up, sim.yaw[i] + yawOff);
+      if (sim.isAir[i] === 1 && Math.abs(sim.pitch[i]) > 0.004) {
+        _quatPitch.setFromAxisAngle(_zAxis, sim.pitch[i]);
+        _quat.multiply(_quatPitch);
+      }
       const sc = sim.hitFlash[i] > 0.35 ? 1.12 : 1.0;
       _scale.set(sc, sc, sc);
       _mat4.compose(_pos, _quat, _scale);
@@ -1305,8 +1547,23 @@ export class InstancedBattleRenderer {
     // Step real GPU-instanced destruction VFX (camera-facing billboard fire, smoke, flashes, sparks, debris)
     this.vfx.update(sim, dt, this.camera.quaternion);
 
-    // Refresh static/vehicle shadow map every 8th frame instead of every frame (8x cheaper!)
+    // Camera-Snapped Shadow Frustum: follows controls.target across the full 5600×3200m theater
+    // (including both Rear HQs at ±2350m!) with texel snapping to prevent shadow shimmer.
     if (!this.isSoftwareGl && this.shadowFrameCounter++ % 8 === 0) {
+      const camDist = this.camera.position.distanceTo(this.controls.target);
+      const shadowHalf = Math.min(1800, Math.max(480, camDist * 1.45));
+      const texelSize = (shadowHalf * 2) / 1024;
+      const snapX = Math.round(this.controls.target.x / texelSize) * texelSize;
+      const snapZ = Math.round(this.controls.target.z / texelSize) * texelSize;
+      this.keyLight.target.position.set(snapX, 0, snapZ);
+      this.keyLight.position.set(snapX + 1300, 1950, snapZ + 1080);
+      this.keyLight.target.updateMatrixWorld();
+      const sCam = this.keyLight.shadow.camera;
+      sCam.left = -shadowHalf;
+      sCam.right = shadowHalf;
+      sCam.top = shadowHalf;
+      sCam.bottom = -shadowHalf;
+      sCam.updateProjectionMatrix();
       this.renderer.shadowMap.needsUpdate = true;
     }
 
@@ -1333,12 +1590,12 @@ export class InstancedBattleRenderer {
     if (this.fpsAccum >= 0.45) {
       const measuredFps = Math.round(this.fpsFrames / this.fpsAccum);
       this.telemetry.fps = measuredFps;
-      // Adaptive FPS governor trims hero GLB count smoothly if device struggles (<32 FPS)
+      // Adaptive FPS governor trims hero GLB count smoothly if device struggles (<28 FPS)
       if (!this.isSoftwareGl) {
-        if (measuredFps < 28 && this.adaptiveLod0Budget > 20) {
-          this.adaptiveLod0Budget = Math.max(20, this.adaptiveLod0Budget - 4);
+        if (measuredFps < 28 && this.adaptiveLod0Budget > 36) {
+          this.adaptiveLod0Budget = Math.max(36, this.adaptiveLod0Budget - 6);
         } else if (measuredFps > 48 && this.adaptiveLod0Budget < MAX_HIGHPOLY_LOD0_TOTAL_HW) {
-          this.adaptiveLod0Budget = Math.min(MAX_HIGHPOLY_LOD0_TOTAL_HW, this.adaptiveLod0Budget + 2);
+          this.adaptiveLod0Budget = Math.min(MAX_HIGHPOLY_LOD0_TOTAL_HW, this.adaptiveLod0Budget + 4);
         }
       }
       this.fpsAccum = 0;
@@ -1360,6 +1617,10 @@ export class InstancedBattleRenderer {
   }
 
   public dispose(): void {
+    if (this.resizeRafId) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = 0;
+    }
     this.resizeObserver.disconnect();
     this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
     this.controls.dispose();

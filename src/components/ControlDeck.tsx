@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Crosshair,
   Pause,
   Play,
   Radio,
@@ -32,11 +33,13 @@ interface ControlDeckProps {
   onResetWins: () => void;
   onSpawn: (team: Team, unit: UnitType, sender: string, count?: number) => void;
   onStressWave: (team: Team) => void;
+  thumbVersions?: Partial<Record<UnitType, number>>;
+  baseThumbVersion?: number;
 }
 
 const QUICK_NAMES = ['علي', 'سارة', 'خالد', 'نور', 'سامي', 'ريم', 'فهد', 'لينا'];
 
-export function ControlDeck({
+export const ControlDeck = memo(function ControlDeck({
   redTeamName,
   blueTeamName,
   paused,
@@ -49,6 +52,8 @@ export function ControlDeck({
   onResetWins,
   onSpawn,
   onStressWave,
+  thumbVersions,
+  baseThumbVersion = 1,
 }: ControlDeckProps) {
   const [expanded, setExpanded] = useState(true);
   const [senderName, setSenderName] = useState('متابع_تجريبي');
@@ -175,11 +180,16 @@ export function ControlDeck({
                     <span className="absolute left-1 top-1 rounded bg-red-600/80 px-1 font-mono text-[8px] font-bold leading-tight text-white">
                       ×{spec.spawnCount}
                     </span>
-                    <div className="h-7 w-7 overflow-hidden rounded border border-red-500/20 bg-[#0d1014]">
+                    <div className="relative flex h-7 w-7 items-center justify-center overflow-hidden rounded border border-red-500/20 bg-[#0d1014]">
+                      <Crosshair className="h-3.5 w-3.5 text-red-400/60" />
                       <img
-                        src={`/thumbnails/${unit}.webp`}
+                        key={`red-${unit}-${thumbVersions?.[unit] ?? baseThumbVersion}`}
+                        src={`/thumbnails/${unit}.webp?v=${thumbVersions?.[unit] ?? baseThumbVersion}`}
                         alt={spec.shortAr}
-                        className="h-full w-full object-cover"
+                        className="absolute inset-0 h-full w-full object-cover"
+                        onLoad={(e) => {
+                          e.currentTarget.style.display = '';
+                        }}
                         onError={(e) => {
                           e.currentTarget.style.display = 'none';
                         }}
@@ -221,11 +231,16 @@ export function ControlDeck({
                     <span className="absolute left-1 top-1 rounded bg-blue-600/80 px-1 font-mono text-[8px] font-bold leading-tight text-white">
                       ×{spec.spawnCount}
                     </span>
-                    <div className="h-7 w-7 overflow-hidden rounded border border-blue-500/20 bg-[#0d1014]">
+                    <div className="relative flex h-7 w-7 items-center justify-center overflow-hidden rounded border border-blue-500/20 bg-[#0d1014]">
+                      <Crosshair className="h-3.5 w-3.5 text-blue-400/60" />
                       <img
-                        src={`/thumbnails/${unit}.webp`}
+                        key={`blue-${unit}-${thumbVersions?.[unit] ?? baseThumbVersion}`}
+                        src={`/thumbnails/${unit}.webp?v=${thumbVersions?.[unit] ?? baseThumbVersion}`}
                         alt={spec.shortAr}
-                        className="h-full w-full object-cover"
+                        className="absolute inset-0 h-full w-full object-cover"
+                        onLoad={(e) => {
+                          e.currentTarget.style.display = '';
+                        }}
                         onError={(e) => {
                           e.currentTarget.style.display = 'none';
                         }}
@@ -244,4 +259,4 @@ export function ControlDeck({
       )}
     </section>
   );
-}
+});

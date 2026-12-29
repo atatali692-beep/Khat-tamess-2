@@ -9,6 +9,7 @@ import type {
 import {
   AIRBASE_X,
   AIRBASE_Z,
+  ARTILLERY_LINE_X,
   BRIDGE_DECK_Y,
   BRIDGE_HALF_WIDTH_MAIN,
   BRIDGE_HALF_WIDTH_SIDE,
@@ -439,21 +440,21 @@ export class TheaterEnvironmentManager {
     this.root.add(this.anchorsGroup);
     this.objectiveRings.length = 0;
 
-    // 1. Atmospheric Gradient Sky Dome
-    const skyGeo = new THREE.SphereGeometry(5600, 32, 20);
+    // 1. Atmospheric Gradient Sky Dome (sized for 5600×3200m theater)
+    const skyGeo = new THREE.SphereGeometry(8400, 32, 20);
     const skyMat = createSkyDomeShader(
       0x3b6fa5,
       0xb9d0df,
       0x3d4834,
-      new THREE.Vector3(950, 1450, 780),
+      new THREE.Vector3(1300, 1950, 1080),
       0xfff1dc
     );
     this.skyMesh = new THREE.Mesh(skyGeo, skyMat);
     this.root.add(this.skyMesh);
 
     // 2. High-detail Natural Sculpted Terrain (with UVs for real Poly Haven CC0 PBR maps)
-    const segX = this.isSoftwareGl ? 120 : 210;
-    const segZ = this.isSoftwareGl ? 72 : 126;
+    const segX = this.isSoftwareGl ? 120 : 220;
+    const segZ = this.isSoftwareGl ? 72 : 132;
     const geo = new THREE.PlaneGeometry(THEATER_W, THEATER_D, segX, segZ);
     geo.rotateX(-Math.PI / 2);
 
@@ -476,8 +477,8 @@ export class TheaterEnvironmentManager {
       const z = pos.getZ(i);
       const y = sampleTerrainHeight(x, z, mapId);
       pos.setY(i, y);
-      // Tile PBR textures realistically (~1 tile per 110 meters)
-      uv.setXY(i, x / 110, z / 110);
+      // Tile PBR textures realistically (~1 tile per 130 meters)
+      uv.setXY(i, x / 130, z / 130);
 
       if (theaterHasRiver(mapId) && y < -0.5) {
         c.setHex(mapId === 'winter' ? 0x9bb0c2 : 0x8d795a);
@@ -506,7 +507,7 @@ export class TheaterEnvironmentManager {
     this.root.add(terrain);
 
     // Outer mountain skirt fading into atmospheric fog
-    const skirtGeo = new THREE.RingGeometry(2350, 6000, 48, 2);
+    const skirtGeo = new THREE.RingGeometry(3200, 8200, 48, 2);
     skirtGeo.rotateX(-Math.PI / 2);
     const skirtMat = new THREE.MeshStandardMaterial({
       color: mapId === 'desert' ? 0xa38258 : mapId === 'winter' ? 0xa2b6c7 : mapId === 'urban' ? 0x454a50 : 0x48543d,
@@ -526,8 +527,8 @@ export class TheaterEnvironmentManager {
     });
 
     for (const hz of HIGHWAY_Z) {
-      const rw = hz === 0 ? 52 : 34;
-      const rGeo = new THREE.PlaneGeometry(3460, rw, 100, 1);
+      const rw = hz === 0 ? 64 : 42;
+      const rGeo = new THREE.PlaneGeometry(4950, rw, 120, 1);
       rGeo.rotateX(-Math.PI / 2);
       const rp = rGeo.attributes.position as THREE.BufferAttribute;
       const ruv = rGeo.attributes.uv as THREE.BufferAttribute;
@@ -667,7 +668,7 @@ export class TheaterEnvironmentManager {
       polygonOffsetFactor: -2,
     });
     for (const dir of [-1, 1]) {
-      const rwGeo = new THREE.PlaneGeometry(315, 48);
+      const rwGeo = new THREE.PlaneGeometry(420, 62);
       rwGeo.rotateX(-Math.PI / 2);
       const rw = new THREE.Mesh(rwGeo, runwayMat);
       rw.position.set(
@@ -678,13 +679,13 @@ export class TheaterEnvironmentManager {
       rw.receiveShadow = true;
       this.root.add(rw);
 
-      const hpGeo = new THREE.PlaneGeometry(46, 46);
+      const hpGeo = new THREE.PlaneGeometry(64, 64);
       hpGeo.rotateX(-Math.PI / 2);
       const hp = new THREE.Mesh(hpGeo, helipadMat);
       hp.position.set(
-        dir * (AIRBASE_X - 115),
-        sampleTerrainHeight(dir * (AIRBASE_X - 115), AIRBASE_Z + 72, mapId) + 0.72,
-        AIRBASE_Z + 72
+        dir * (AIRBASE_X - 140),
+        sampleTerrainHeight(dir * (AIRBASE_X - 140), AIRBASE_Z + 90, mapId) + 0.72,
+        AIRBASE_Z + 90
       );
       hp.receiveShadow = true;
       this.root.add(hp);
@@ -692,11 +693,11 @@ export class TheaterEnvironmentManager {
 
     // 7. Strategic Objective Control Rings (ALPHA / BRAVO / CHARLIE)
     for (const [z, r] of [
-      [FLANK_NORTH_Z, 135],
-      [0, 155],
-      [FLANK_SOUTH_Z, 135],
+      [FLANK_NORTH_Z, 175],
+      [0, 205],
+      [FLANK_SOUTH_Z, 175],
     ] as const) {
-      const ringGeo = new THREE.RingGeometry(r - 6, r, 48);
+      const ringGeo = new THREE.RingGeometry(r - 7, r, 56);
       ringGeo.rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshBasicMaterial({
         color: 0xf59e0b,
@@ -710,16 +711,22 @@ export class TheaterEnvironmentManager {
       this.objectiveRings.push(ring);
     }
 
-    // 8. Defense Line dividers
+    // 8. Defense Line & Stationary Fire Support dividers
     for (const dir of [-1, 1]) {
       const colHex = dir === -1 ? 0xef4444 : 0x3b82f6;
       const lineMat = new THREE.LineBasicMaterial({ color: colHex, transparent: true, opacity: 0.42 });
-      for (const lx of [DEFENSE_LINE_1_X, DEFENSE_LINE_2_X]) {
+      const artLineMat = new THREE.LineBasicMaterial({ color: colHex, transparent: true, opacity: 0.28 });
+      for (const lx of [DEFENSE_LINE_1_X, DEFENSE_LINE_2_X, ARTILLERY_LINE_X]) {
         const pts: THREE.Vector3[] = [];
-        for (let z = -760; z <= 760; z += 40) {
+        for (let z = -1020; z <= 1020; z += 48) {
           pts.push(new THREE.Vector3(dir * lx, sampleTerrainHeight(dir * lx, z, mapId) + 1.15, z));
         }
-        this.root.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
+        this.root.add(
+          new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints(pts),
+            lx === ARTILLERY_LINE_X ? artLineMat : lineMat
+          )
+        );
       }
     }
 

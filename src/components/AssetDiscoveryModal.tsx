@@ -33,7 +33,8 @@ import {
   downloadAndPackDiscoveredAsset,
   importLocalModelFile,
 } from '../engine/assets/glbImporter';
-import { saveSlotToProjectFiles } from '../engine/assets/projectSync';
+import { saveSlotToProjectFiles, uploadSlotThumbnail } from '../engine/assets/projectSync';
+import { captureGlbThumbnailWebp } from '../engine/assets/thumbnailGenerator';
 import { AssetPreview3D } from './AssetPreview3D';
 
 interface AssetDiscoveryModalProps {
@@ -46,6 +47,7 @@ interface AssetDiscoveryModalProps {
     glbBuffer: ArrayBuffer,
     meta: { fileName: string; assetId: string; source: string; licenseLabel: string }
   ) => Promise<void>;
+  onThumbnailUpdated?: (slot: AssetSlotId) => void;
 }
 
 const QUICK_CATEGORIES: { id: AssetCategoryFilter; label: string }[] = [
@@ -104,6 +106,7 @@ export function AssetDiscoveryModal({
   initialCategory,
   onClose,
   onAssetApplied,
+  onThumbnailUpdated,
 }: AssetDiscoveryModalProps) {
   const [modalTab, setModalTab] = useState<'discover' | 'library' | 'sources'>('discover');
   const [category, setCategory] = useState<AssetCategoryFilter>(
@@ -129,6 +132,12 @@ export function AssetDiscoveryModal({
   const [actionStatus, setActionStatus] = useState<{ type: 'ok' | 'err' | 'info'; text: string } | null>(
     null
   );
+  const [importedLocalAsset, setImportedLocalAsset] = useState<{
+    meta: SavedLibraryAssetMeta;
+    appliedSlot: AssetSlotId;
+    syncOk: boolean;
+    syncError?: string;
+  } | null>(null);
 
   const [libraryItems, setLibraryItems] = useState<SavedLibraryAssetMeta[]>([]);
   const localFileRef = useRef<HTMLInputElement | null>(null);
@@ -205,6 +214,7 @@ export function AssetDiscoveryModal({
   if (!open) return null;
 
   const handlePreview = async (asset: DiscoveredAsset) => {
+    setImportedLocalAsset(null);
     setSelectedAsset(asset);
     setPreviewTitle(asset.name);
     setActionStatus(null);
@@ -332,6 +342,7 @@ export function AssetDiscoveryModal({
         source: asset.sourceLabelAr,
         licenseLabel: asset.license.label,
       });
+      onThumbnailUpdated?.(targetUnit);
 
       setPreviewEmbedUrl(null);
       setPreviewBuffer(glbBuffer);
@@ -392,15 +403,46 @@ export function AssetDiscoveryModal({
         source: 'استيراد محلي',
         licenseLabel: 'ملف محلي',
       });
+      // Auto-render a real crisp 3D WebP thumbnail straight from the imported GLB!
+      const thumbBlob = await captureGlbThumbnailWebp(packed.glbBuffer);
+      if (thumbBlob) {
+        await uploadSlotThumbnail(targetUnit, thumbBlob);
+      }
+      onThumbnailUpdated?.(targetUnit);
+      setSelectedAsset(null);
       setPreviewEmbedUrl(null);
       setPreviewBuffer(packed.glbBuffer);
       setPreviewTitle(cleanName);
+      setImportedLocalAsset({
+        meta: {
+          id: localAssetObj.id,
+          name: localAssetObj.name,
+          source: localAssetObj.source,
+          sourceUrl: localAssetObj.sourceUrl,
+          author: localAssetObj.author,
+          licenseLabel: localAssetObj.licenseLabel,
+          licenseSlug: localAssetObj.licenseSlug,
+          commercialAllowed: localAssetObj.commercialAllowed,
+          attributionRequired: localAssetObj.attributionRequired,
+          attributionText: localAssetObj.attributionText,
+          thumbnailUrl: localAssetObj.thumbnailUrl,
+          byteSize: localAssetObj.byteSize,
+          triangles: localAssetObj.triangles,
+          hasPbrMaps: localAssetObj.hasPbrMaps,
+          assignedUnitType: targetUnit,
+          savedAt: localAssetObj.savedAt,
+        },
+        appliedSlot: targetUnit,
+        syncOk: syncRes.ok,
+        syncError: syncRes.error,
+      });
       await refreshLibrary();
+      const targetLabel = UNIT_OPTIONS.find((u) => u.id === targetUnit)?.label ?? targetUnit;
       setActionStatus({
-        type: 'ok',
+        type: syncRes.ok ? 'ok' : 'info',
         text: syncRes.ok
-          ? `تم استيراد «${file.name}» وحفظه داخل ملفات المشروع الجاهزة للـ GitHub.`
-          : `تم استيراد «${file.name}» محلياً. ملاحظة حفظ المشروع: ${syncRes.error}`,
+          ? `تمت إضافة «${cleanName}» وتطبيقه مباشرة على (${targetLabel}) وحفظه داخل ملفات المشروع الجاهزة للـ GitHub.`
+          : `تمت إضافة «${cleanName}» على (${targetLabel}) محلياً. ملاحظة حفظ المشروع: ${syncRes.error}`,
       });
     } catch (err) {
       setActionStatus({
@@ -425,15 +467,29 @@ export function AssetDiscoveryModal({
         source: full.source,
         licenseLabel: full.licenseLabel,
       });
+      if (!full.thumbnailUrl) {
+        const thumbBlob = await captureGlbThumbnailWebp(full.glbBuffer);
+        if (thumbBlob) {
+          await uploadSlotThumbnail(unit, thumbBlob);
+        }
+      }
+      onThumbnailUpdated?.(unit);
       setPreviewEmbedUrl(null);
       setPreviewBuffer(full.glbBuffer);
       setPreviewTitle(full.name);
+      setSelectedAsset(null);
+      setImportedLocalAsset({
+        meta,
+        appliedSlot: unit,
+        syncOk: syncRes.ok,
+        syncError: syncRes.error,
+      });
       const label = UNIT_OPTIONS.find((u) => u.id === unit)?.label ?? unit;
       setActionStatus({
-        type: 'ok',
+        type: syncRes.ok ? 'ok' : 'info',
         text: syncRes.ok
           ? `تم ربط «${full.name}» بـ (${label}) وحفظه في ملفات المشروع للـ GitHub.`
-          : `تم ربط «${full.name}» محلياً بـ (${label}).`,
+          : `تم ربط «${full.name}» محلياً بـ (${label}). ملاحظة حفظ المشروع: ${syncRes.error}`,
       });
     } catch (err) {
       setActionStatus({
@@ -555,6 +611,30 @@ export function AssetDiscoveryModal({
           </div>
         </div>
 
+        {/* Always-Visible Global Status Banner */}
+        {actionStatus && (
+          <div
+            className={`mx-4 mt-2.5 flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-[11px] font-semibold ${
+              actionStatus.type === 'ok'
+                ? 'border-emerald-500/40 bg-emerald-950/60 text-emerald-200'
+                : actionStatus.type === 'err'
+                ? 'border-red-500/40 bg-red-950/60 text-red-200'
+                : 'border-amber-500/40 bg-amber-950/50 text-amber-200'
+            }`}
+          >
+            <span>{actionStatus.text}</span>
+            {actionStatus.type === 'ok' && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="shrink-0 rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500"
+              >
+                إغلاق والعودة للمعركة
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Body */}
         {modalTab === 'discover' && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
@@ -646,21 +726,6 @@ export function AssetDiscoveryModal({
                   بحث
                 </button>
               </form>
-
-              {/* Status Banner */}
-              {actionStatus && (
-                <div
-                  className={`mb-2.5 rounded-md border px-3 py-2 text-[11px] font-semibold ${
-                    actionStatus.type === 'ok'
-                      ? 'border-emerald-500/40 bg-emerald-950/50 text-emerald-200'
-                      : actionStatus.type === 'err'
-                      ? 'border-red-500/40 bg-red-950/50 text-red-200'
-                      : 'border-amber-500/40 bg-amber-950/40 text-amber-200'
-                  }`}
-                >
-                  {actionStatus.text}
-                </div>
-              )}
 
               {searchError && (
                 <div className="mb-2.5 rounded-md border border-red-500/40 bg-red-950/50 px-3 py-2 text-[11px] text-red-200">
@@ -867,7 +932,50 @@ export function AssetDiscoveryModal({
                 label={previewTitle}
               />
 
-              {selectedAsset ? (
+              {importedLocalAsset ? (
+                <div className="space-y-2.5 rounded-lg border border-emerald-500/40 bg-[#0f1a18] p-2.5 text-[11px]">
+                  <div className="flex items-center gap-1.5 font-extrabold text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{importedLocalAsset.meta.name}</span>
+                  </div>
+                  <div className="space-y-1 text-slate-300">
+                    <div>
+                      <span className="text-slate-400">مطبّق حالياً على:</span>{' '}
+                      <strong className="text-white">
+                        {UNIT_OPTIONS.find((u) => u.id === importedLocalAsset.appliedSlot)?.label ??
+                          importedLocalAsset.appliedSlot}
+                      </strong>
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-400 tabular-nums">
+                      {importedLocalAsset.meta.triangles.toLocaleString('en-US')} tri ·{' '}
+                      {formatBytes(importedLocalAsset.meta.byteSize)} ·{' '}
+                      {importedLocalAsset.meta.hasPbrMaps ? 'PBR' : 'Color'}
+                    </div>
+                    <div className={importedLocalAsset.syncOk ? 'text-emerald-300' : 'text-amber-300'}>
+                      {importedLocalAsset.syncOk
+                        ? 'محفوظ في ملفات المشروع وجاهز للرفع إلى GitHub.'
+                        : `محفوظ محلياً فقط (${importedLocalAsset.syncError || 'تحقق من الحجم'}).`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleBindFromLibrary(importedLocalAsset.meta, targetUnit)}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-md bg-emerald-600 py-2 text-xs font-bold text-white hover:bg-emerald-500"
+                  >
+                    <Download className="h-4 w-4" />
+                    {targetUnit === importedLocalAsset.appliedSlot
+                      ? `إعادة تطبيق وحفظ على (${UNIT_OPTIONS.find((u) => u.id === targetUnit)?.label})`
+                      : `نقل وتطبيق على (${UNIT_OPTIONS.find((u) => u.id === targetUnit)?.label})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-950/50 py-1.5 text-[11px] font-bold text-emerald-200 hover:bg-emerald-900/60"
+                  >
+                    تم — العودة للمعركة
+                  </button>
+                </div>
+              ) : selectedAsset ? (
                 <div className="space-y-2 rounded-lg border border-[#22303c] bg-[#111820] p-2.5 text-[11px]">
                   <div className="font-bold text-white">{selectedAsset.name}</div>
                   <div className="space-y-1 text-slate-300">

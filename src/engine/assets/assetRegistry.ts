@@ -34,14 +34,14 @@ export interface LoadedUnitVisual {
 }
 
 const TARGET_DIMENSIONS_METERS: Record<UnitType, number> = {
-  infantry: 7.2,
-  rpg: 7.6,
-  apc: 15.0,
-  tank: 18.5,
-  sam: 16.5,
-  artillery: 17.5,
-  heli: 24.0,
-  jet: 28.0,
+  infantry: 13.0,
+  rpg: 13.8,
+  apc: 25.0,
+  tank: 31.0,
+  sam: 28.5,
+  artillery: 30.0,
+  heli: 38.0,
+  jet: 46.0,
 };
 
 const ASSET_LABELS_AR: Record<UnitType, string> = {
@@ -63,7 +63,7 @@ const ASSET_LABELS_AR: Record<UnitType, string> = {
  * ZERO BoxGeometry / CylinderGeometry fake soldiers or tanks!
  */
 function buildTacticalProxyGeometry(type: UnitType, scaleMeters: number): THREE.BufferGeometry {
-  const s = scaleMeters * 0.55;
+  const s = scaleMeters * 0.92;
   const shape = new THREE.Shape();
 
   if (type === 'infantry') {

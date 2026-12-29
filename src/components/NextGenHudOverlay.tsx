@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import {
   Activity,
   ChevronDown,
@@ -43,6 +43,8 @@ interface NextGenHudOverlayProps {
   onOpenDiscovery: (slot?: AssetSlotId, category?: AssetCategoryFilter) => void;
   onClearAsset: (slot: AssetSlotId) => void;
   onRotateUnit?: (unit: UnitType) => void;
+  thumbVersions?: Partial<Record<AssetSlotId, number>>;
+  baseThumbVersion?: number;
 }
 
 const BENCH_TIERS = [500, 2000, 5000, 10000] as const;
@@ -66,7 +68,7 @@ const DOCTRINES: BattleDoctrine[] = [
   'all_out_assault',
 ];
 
-export function NextGenHudOverlay({
+export const NextGenHudOverlay = memo(function NextGenHudOverlay({
   simTelemetry,
   renderTelemetry,
   assetManifest,
@@ -83,6 +85,8 @@ export function NextGenHudOverlay({
   onOpenDiscovery,
   onClearAsset,
   onRotateUnit,
+  thumbVersions,
+  baseThumbVersion = 1,
 }: NextGenHudOverlayProps) {
   const [dockOpen, setDockOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'assets' | 'bench' | 'doctrine' | 'cam'>('assets');
@@ -365,9 +369,13 @@ export function NextGenHudOverlay({
                         {item.status === 'loaded_glb' && (
                           <div className="h-9 w-9 shrink-0 overflow-hidden rounded border border-[#2b3c4a] bg-[#0a0f14]">
                             <img
-                              src={`/thumbnails/${item.type}.webp`}
+                              key={`${item.type}-${thumbVersions?.[item.type] ?? baseThumbVersion}-${item.assetId ?? ''}`}
+                              src={`/thumbnails/${item.type}.webp?v=${thumbVersions?.[item.type] ?? baseThumbVersion}`}
                               alt={item.labelAr}
                               className="h-full w-full object-cover"
+                              onLoad={(e) => {
+                                e.currentTarget.style.display = '';
+                              }}
                               onError={(e) => {
                                 e.currentTarget.style.display = 'none';
                               }}
@@ -458,9 +466,13 @@ export function NextGenHudOverlay({
                         {item.status === 'loaded_glb' && (
                           <div className="h-9 w-9 shrink-0 overflow-hidden rounded border border-[#2b3c4a] bg-[#0a0f14]">
                             <img
-                              src={`/thumbnails/${item.slot}.webp`}
+                              key={`${item.slot}-${thumbVersions?.[item.slot] ?? baseThumbVersion}-${item.assetId ?? ''}`}
+                              src={`/thumbnails/${item.slot}.webp?v=${thumbVersions?.[item.slot] ?? baseThumbVersion}`}
                               alt={item.labelAr}
                               className="h-full w-full object-cover"
+                              onLoad={(e) => {
+                                e.currentTarget.style.display = '';
+                              }}
                               onError={(e) => {
                                 e.currentTarget.style.display = 'none';
                               }}
@@ -588,4 +600,4 @@ export function NextGenHudOverlay({
       )}
     </div>
   );
-}
+});

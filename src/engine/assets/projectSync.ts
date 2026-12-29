@@ -26,18 +26,20 @@ export async function saveSlotToProjectFiles(
   try {
     let savedGlb = false;
     if (canSaveBinaryToRepo(asset) && asset.glbBuffer && asset.glbBuffer.byteLength > 0) {
-      if (asset.glbBuffer.byteLength <= 25 * 1024 * 1024) {
-        const upRes = await fetch(`/api/assets/project-slot/${encodeURIComponent(slot)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: asset.glbBuffer,
-        });
-        if (!upRes.ok) {
-          const j = (await upRes.json().catch(() => ({}))) as { error?: string };
-          return { ok: false, error: j.error || `GLB HTTP ${upRes.status}` };
-        }
-        savedGlb = true;
+      if (asset.glbBuffer.byteLength > 25 * 1024 * 1024) {
+        const mb = (asset.glbBuffer.byteLength / (1024 * 1024)).toFixed(1);
+        return { ok: false, error: `حجم الملف (${mb}MB) يتجاوز حد الحفظ في المشروع (25MB)` };
       }
+      const upRes = await fetch(`/api/assets/project-slot/${encodeURIComponent(slot)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: asset.glbBuffer,
+      });
+      if (!upRes.ok) {
+        const j = (await upRes.json().catch(() => ({}))) as { error?: string };
+        return { ok: false, error: j.error || `GLB HTTP ${upRes.status}` };
+      }
+      savedGlb = true;
     }
 
     const metaRes = await fetch('/api/assets/project-meta', {
@@ -71,6 +73,24 @@ export async function saveSlotToProjectFiles(
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بالخادم المحلي' };
+  }
+}
+
+export async function uploadSlotThumbnail(
+  slot: AssetSlotId,
+  blob: Blob
+): Promise<{ ok: boolean; localThumbnailPath?: string }> {
+  try {
+    const res = await fetch(`/api/assets/project-thumbnail/${encodeURIComponent(slot)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': blob.type || 'image/webp' },
+      body: blob,
+    });
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as { localThumbnailPath?: string };
+    return { ok: true, localThumbnailPath: data.localThumbnailPath };
+  } catch {
+    return { ok: false };
   }
 }
 

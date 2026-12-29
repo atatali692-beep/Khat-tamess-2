@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Box,
   Camera,
@@ -21,11 +21,19 @@ import { saveAssetToLibrary } from './engine/assets/assetLibraryDb';
 import type { UnitAssetManifestEntry } from './engine/assets/assetRegistry';
 import type { AssetCategoryFilter, AssetSlotId } from './engine/assets/discoveryTypes';
 import { importLocalModelFile } from './engine/assets/glbImporter';
-import { saveSlotToProjectFiles } from './engine/assets/projectSync';
+import {
+  fetchProjectManifest,
+  saveSlotToProjectFiles,
+  uploadSlotThumbnail,
+} from './engine/assets/projectSync';
+import { captureGlbThumbnailWebp } from './engine/assets/thumbnailGenerator';
 import { NextGenMilitaryEngine } from './engine/NextGenEngine';
 import type { NextGenCameraPreset } from './engine/rendering/instancedRenderer';
 import type { BuildingSlotManifestEntry } from './engine/rendering/theaterEnvironment';
 import {
+  AIRBASE_X,
+  AIRBASE_Z,
+  ARTILLERY_LINE_X,
   THEATER_D,
   THEATER_W,
   HIGHWAY_Z,
@@ -43,12 +51,13 @@ import type {
 } from './engine/simulation/types';
 import { TikTokBridgeAdapter } from './game/adapter';
 import { TacticalAudioMixer } from './game/audio';
-import { BASE_MAX_HP, MilitaryBattleEngine } from './game/engine';
 import { loadSettings, loadStats, saveSettings, saveStats } from './game/storage';
 import {
+  BASE_MAX_HP,
   ConnectionStatus,
   GameSettings,
   HudSnapshot,
+  InitialArmyPreset,
   MAP_ASSETS,
   MAP_CATALOG,
   MapId,
@@ -56,33 +65,19 @@ import {
   Team,
   UnitType,
 } from './game/types';
-import {
-  CameraPresetId,
-  MilitaryBattleEngine3D,
-  RadarSnapshot,
-  WORLD_3D_D,
-  WORLD_3D_W,
-} from './game3d/battleEngine3d';
-import { BLUE_BASES, BRIDGE_Z, mapHasRiver, RED_BASES, riverCenterAtZ } from './game3d/terrain';
 
-type ActiveEngine = MilitaryBattleEngine | MilitaryBattleEngine3D | NextGenMilitaryEngine;
-
-const CAMERA_PRESET_BUTTONS: { id: CameraPresetId; label: string }[] = [
-  { id: 'director', label: 'المخرج الذكي' },
-  { id: 'overview', label: 'نظرة شاملة' },
-  { id: 'frontline', label: 'أعنف اشتباك' },
-  { id: 'red_base', label: 'القاعدة الحمراء' },
-  { id: 'red_airbase', label: 'مطار الأحمر' },
-  { id: 'blue_base', label: 'القاعدة الزرقاء' },
-  { id: 'blue_airbase', label: 'مطار الأزرق' },
-  { id: 'ground', label: 'لقطة أرضية' },
-  { id: 'tour', label: 'جولة تلقائية' },
+const INITIAL_ARMY_PRESETS: { id: InitialArmyPreset; label: string }[] = [
+  { id: 'empty', label: 'فارغ 0' },
+  { id: 'small', label: 'طليعة 18' },
+  { id: 'medium', label: 'متوسط 56' },
 ];
 
 const NEXTGEN_QUICK_CAMERAS: { id: NextGenCameraPreset; label: string }[] = [
   { id: 'director', label: 'المخرج الذكي' },
   { id: 'frontline', label: 'أعنف اشتباك' },
   { id: 'overview', label: 'نظرة شاملة' },
+  { id: 'red_parade', label: 'اصطفاف الأحمر' },
+  { id: 'blue_parade', label: 'اصطفاف الأزرق' },
   { id: 'red_hq', label: 'قيادة الأحمر' },
   { id: 'blue_hq', label: 'قيادة الأزرق' },
   { id: 'north_flank', label: 'شمال' },
@@ -103,6 +98,8 @@ const INITIAL_HUD: HudSnapshot = {
   blueReserveCount: 0,
   redTotalUnits: 0,
   blueTotalUnits: 0,
+  redKills: 0,
+  blueKills: 0,
   redWins: 0,
   blueWins: 0,
   roundNumber: 1,
@@ -164,20 +161,19 @@ function ContributorAvatar({ entry, team }: { entry: MvpEntry; team: Team }) {
 }
 
 export default function App() {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const mount3dRef = useRef<HTMLDivElement | null>(null);
   const radarCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const engineRef = useRef<ActiveEngine | null>(null);
-  const engine3dRef = useRef<MilitaryBattleEngine3D | null>(null);
-  const nextGenRef = useRef<NextGenMilitaryEngine | null>(null);
+  const engineRef = useRef<NextGenMilitaryEngine | null>(null);
   const audioRef = useRef<TacticalAudioMixer | null>(null);
   const adapterRef = useRef<TikTokBridgeAdapter | null>(null);
 
-  const [renderMode, setRenderMode] = useState<'nextgen' | '3d' | '2d'>('nextgen');
+  const [webglLost, setWebglLost] = useState(false);
   const [simTelemetry, setSimTelemetry] = useState<SimTelemetry | null>(null);
   const [renderTelemetry, setRenderTelemetry] = useState<RenderTelemetry | null>(null);
   const [assetManifest, setAssetManifest] = useState<UnitAssetManifestEntry[]>([]);
   const [buildingManifest, setBuildingManifest] = useState<BuildingSlotManifestEntry[]>([]);
+  const [baseThumbVersion] = useState<number>(() => Date.now());
+  const [thumbVersions, setThumbVersions] = useState<Partial<Record<AssetSlotId, number>>>({});
   const [benchActive, setBenchActive] = useState(false);
   const [benchProgress, setBenchProgress] = useState(0);
   const [benchReport, setBenchReport] = useState<BenchmarkReport | null>(null);
@@ -186,7 +182,6 @@ export default function App() {
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
   const [discoveryUnit, setDiscoveryUnit] = useState<AssetSlotId>('infantry');
   const [discoveryCategory, setDiscoveryCategory] = useState<AssetCategoryFilter | undefined>(undefined);
-  const [cameraPreset, setCameraPreset] = useState<CameraPresetId>('director');
   const [nextGenCamPreset, setNextGenCamPreset] = useState<NextGenCameraPreset>('director');
   const [directorLabel, setDirectorLabel] = useState<string | null>('المخرج الذكي: متابعة الجبهة');
   const [settings, setSettings] = useState<GameSettings>(() => loadSettings());
@@ -210,6 +205,57 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [simActive, setSimActive] = useState(false);
   const [prepMinutes, setPrepMinutes] = useState<1 | 2 | 3>(2);
+
+  const bumpThumbVersion = useCallback((slot: AssetSlotId) => {
+    setThumbVersions((prev) => ({ ...prev, [slot]: Date.now() }));
+  }, []);
+
+  // Auto-generate missing real 3D WebP thumbnails (e.g., SAM Patriot GLB uploaded without remote thumbnail)
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const manifest = await fetchProjectManifest();
+      if (!manifest?.slots || cancelled) return;
+      for (const entry of Object.values(manifest.slots)) {
+        if (cancelled || !entry?.localGlbPath) continue;
+        let needsThumb = !entry.localThumbnailPath;
+        if (!needsThumb && entry.localThumbnailPath) {
+          try {
+            const headRes = await fetch(`${entry.localThumbnailPath}?v=${entry.savedAt || Date.now()}`, {
+              method: 'HEAD',
+              cache: 'no-store',
+            });
+            const ct = headRes.headers.get('content-type') || '';
+            if (!headRes.ok || !ct.startsWith('image/')) {
+              needsThumb = true;
+            }
+          } catch {
+            needsThumb = true;
+          }
+        }
+        if (!needsThumb || cancelled) continue;
+        try {
+          const res = await fetch(`${entry.localGlbPath}?v=${entry.savedAt || Date.now()}`, {
+            cache: 'no-store',
+          });
+          if (!res.ok || cancelled) continue;
+          const buf = await res.arrayBuffer();
+          const blob = await captureGlbThumbnailWebp(buf);
+          if (blob && !cancelled) {
+            const up = await uploadSlotThumbnail(entry.slot, blob);
+            if (up.ok && !cancelled) {
+              setThumbVersions((prev) => ({ ...prev, [entry.slot]: Date.now() }));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Initialize audio & TikTok adapter once
   useEffect(() => {
@@ -259,268 +305,142 @@ export default function App() {
     };
   }, []);
 
-  // Initialize either Three.js 3D Engine (default) or 2D Canvas Engine fallback
+  // Initialize Pure ECS NextGenMilitaryEngine
   useEffect(() => {
     const audio = audioRef.current;
     const adapter = adapterRef.current;
-    if (!audio || !adapter) return;
+    const mount = mount3dRef.current;
+    if (!audio || !adapter || !mount) return;
 
     const currentSettings = loadSettings();
     const currentStats = loadStats();
 
-    if (renderMode === 'nextgen') {
-      const mount = mount3dRef.current;
-      if (!mount) return;
-      try {
-        const ng = new NextGenMilitaryEngine(mount, currentSettings, currentStats, audio, {
-          onHudUpdate: (snapshot) => setHud(snapshot),
-          onStatsChange: (stats) => saveStats(stats),
-          onTelemetry: (st, rt, manifest, bldManifest) => {
-            setSimTelemetry(st);
-            setRenderTelemetry(rt);
-            setAssetManifest(manifest);
-            setBuildingManifest(bldManifest);
-          },
-          onBenchmarkProgress: (active, progress, report) => {
-            setBenchActive(active);
-            setBenchProgress(progress);
-            if (report) setBenchReport(report);
-          },
-          onRadarUpdate: (radar) => {
-            const rc = radarCanvasRef.current;
-            if (!rc) return;
-            const ctx = rc.getContext('2d');
-            if (!ctx) return;
-            const w = rc.width;
-            const h = rc.height;
-            const toX = (wx: number) => ((wx + THEATER_W * 0.5) / THEATER_W) * w;
-            const toY = (wz: number) => ((wz + THEATER_D * 0.5) / THEATER_D) * h;
-
-            ctx.fillStyle = radar.mapId === 'desert' ? '#261f14' : radar.mapId === 'winter' ? '#16202a' : radar.mapId === 'urban' ? '#171b1e' : '#111a14';
-            ctx.fillRect(0, 0, w, h);
-
-            if (theaterHasRiver(radar.mapId)) {
-              ctx.strokeStyle = radar.mapId === 'winter' ? '#4d7796' : '#1d5678';
-              ctx.lineWidth = 4;
-              ctx.beginPath();
-              for (let z = -THEATER_D * 0.5; z <= THEATER_D * 0.5; z += 60) {
-                const px = toX(theaterRiverCenterX(z, radar.mapId));
-                const py = toY(z);
-                if (z === -THEATER_D * 0.5) ctx.moveTo(px, py);
-                else ctx.lineTo(px, py);
-              }
-              ctx.stroke();
-            }
-
-            ctx.strokeStyle = '#3b4248';
-            ctx.lineWidth = 1.5;
-            for (const hz of HIGHWAY_Z) {
-              const py = toY(hz);
-              ctx.beginPath();
-              ctx.moveTo(toX(-HQ_X), py);
-              ctx.lineTo(toX(HQ_X), py);
-              ctx.stroke();
-            }
-
-            // Rear HQ & Defense Lines (Army IN FRONT protecting Rear HQ!)
-            for (const [dir, col] of [[-1, '#dc2626'], [1, '#2563eb']] as const) {
-              ctx.fillStyle = col;
-              ctx.fillRect(toX(dir * HQ_X) - 5, toY(0) - 9, 10, 18);
-              ctx.strokeStyle = col;
-              ctx.lineWidth = 1;
-              ctx.globalAlpha = 0.55;
-              ctx.beginPath();
-              ctx.moveTo(toX(dir * DEFENSE_LINE_1_X), toY(-760));
-              ctx.lineTo(toX(dir * DEFENSE_LINE_1_X), toY(760));
-              ctx.moveTo(toX(dir * DEFENSE_LINE_2_X), toY(-700));
-              ctx.lineTo(toX(dir * DEFENSE_LINE_2_X), toY(700));
-              ctx.stroke();
-              ctx.globalAlpha = 1;
-            }
-
-            for (const u of radar.units) {
-              ctx.fillStyle = u.team === 'red' ? '#ff6b6b' : '#60a5fa';
-              ctx.fillRect(toX(u.x) - 1, toY(u.z) - 1, u.heavy ? 2.6 : 1.7, u.heavy ? 2.6 : 1.7);
-            }
-
-            // Hottest firefight marker (subtle amber bracket)
-            const hx = toX(radar.hotX);
-            const hy = toY(radar.hotZ);
-            ctx.strokeStyle = 'rgba(251, 191, 36, 0.8)';
-            ctx.lineWidth = 1.2;
-            ctx.beginPath();
-            ctx.arc(hx, hy, 7, 0, Math.PI * 2);
-            ctx.stroke();
-
-            const cx = toX(radar.camX);
-            const cy = toY(radar.camZ);
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.1;
-            ctx.strokeRect(cx - 5, cy - 3.5, 10, 7);
-          },
-          onDirectorLabel: (label) => setDirectorLabel(label),
-          onWebglLost: () => setRenderMode('2d'),
-          getViewerCount: () => adapter.getViewerCount(),
-        });
-        engineRef.current = ng;
-        engine3dRef.current = null;
-        nextGenRef.current = ng;
-        setNextGenCamPreset('director');
-        ng.start();
-        setPaused(false);
-        return () => {
-          ng.destroy();
-          engineRef.current = null;
-          nextGenRef.current = null;
-        };
-      } catch (err) {
-        console.error('[NextGenEngine] Init failed:', err);
-        setRenderMode('2d');
-        return;
-      }
-    }
-
-    if (renderMode === '3d') {
-      const mount = mount3dRef.current;
-      if (!mount) return;
-      try {
-        const engine3d = new MilitaryBattleEngine3D(mount, currentSettings, currentStats, audio, {
-          onHudUpdate: (snapshot) => setHud(snapshot),
-          onStatsChange: (stats) => saveStats(stats),
-          onMapAutoChange: (mapId) => {
-            setSettings((prev) => {
-              const next = { ...prev, mapId };
-              saveSettings(next);
-              return next;
-            });
-          },
-          onDirectorLabel: (label) => setDirectorLabel(label),
-          onRadarUpdate: (radar: RadarSnapshot) => {
-            const rc = radarCanvasRef.current;
-            if (!rc) return;
-            const ctx = rc.getContext('2d');
-            if (!ctx) return;
-            const w = rc.width;
-            const h = rc.height;
-            const toX = (wx: number) => ((wx + WORLD_3D_W * 0.5) / WORLD_3D_W) * w;
-            const toY = (wz: number) => ((wz + WORLD_3D_D * 0.5) / WORLD_3D_D) * h;
-
-            ctx.fillStyle = radar.mapId === 'desert' ? '#261f14' : radar.mapId === 'winter' ? '#16202a' : radar.mapId === 'urban' ? '#171b1e' : '#111a14';
-            ctx.fillRect(0, 0, w, h);
-
-            // Winding river
-            if (mapHasRiver(radar.mapId)) {
-              ctx.strokeStyle = radar.mapId === 'winter' ? '#4d7796' : '#1d5678';
-              ctx.lineWidth = 6;
-              ctx.beginPath();
-              for (let z = -WORLD_3D_D * 0.5; z <= WORLD_3D_D * 0.5; z += 40) {
-                const px = toX(riverCenterAtZ(z, radar.mapId));
-                const py = toY(z);
-                if (z === -WORLD_3D_D * 0.5) ctx.moveTo(px, py);
-                else ctx.lineTo(px, py);
-              }
-              ctx.stroke();
-            }
-
-            // 3 Grand East-West highways spanning the 2400m theater
-            ctx.strokeStyle = '#3b4248';
-            ctx.lineWidth = 2;
-            for (const bz of BRIDGE_Z) {
-              const py = toY(bz);
-              ctx.beginPath();
-              ctx.moveTo(toX(-760), py);
-              ctx.lineTo(toX(760), py);
-              ctx.stroke();
-            }
-
-            // 12 Separated Military Complexes + Massive Rear Army Staging Yards
-            const drawBase = (bx: number, bz: number, col: string, rw: number, rh: number) => {
-              ctx.fillStyle = col;
-              ctx.fillRect(toX(bx) - rw / 2, toY(bz) - rh / 2, rw, rh);
-            };
-            for (const [b, col] of [[RED_BASES, '#dc2626'], [BLUE_BASES, '#2563eb']] as const) {
-              drawBase(b.stagingYard.x, b.stagingYard.z, col === '#dc2626' ? 'rgba(220,38,38,0.28)' : 'rgba(37,99,235,0.28)', 24, 34);
-              drawBase(b.citadel.x, b.citadel.z, col, 8, 9);
-              drawBase(b.barracks.x, b.barracks.z, col, 5, 4);
-              drawBase(b.armorDepot.x, b.armorDepot.z, col, 5, 5);
-              drawBase(b.fireBase.x, b.fireBase.z, col, 5, 4);
-              drawBase(b.airbase.x, b.airbase.z - 14, col, 16, 3);
-            }
-
-            // Live unit dots
-            for (const u of radar.units) {
-              ctx.fillStyle = u.team === 'red' ? '#ff6b6b' : '#60a5fa';
-              const ux = toX(u.x);
-              const uy = toY(u.z);
-              if (u.air) {
-                ctx.fillRect(ux - 2.2, uy - 2.2, 4.4, 4.4);
-              } else {
-                const sz = u.heavy ? 3.2 : 2.1;
-                ctx.fillRect(ux - sz / 2, uy - sz / 2, sz, sz);
-              }
-            }
-
-            // Hottest firefight marker (subtle amber bracket)
-            const hx = toX(radar.hotX);
-            const hy = toY(radar.hotZ);
-            ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.arc(hx, hy, 7, 0, Math.PI * 2);
-            ctx.stroke();
-
-            // Active camera target crosshair
-            const cx = toX(radar.camX);
-            const cy = toY(radar.camZ);
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.2;
-            ctx.strokeRect(cx - 5, cy - 3.5, 10, 7);
-          },
-          onWebglLost: () => {
-            setRenderMode('2d');
-          },
-          getViewerCount: () => adapter.getViewerCount(),
-        });
-        engineRef.current = engine3d;
-        engine3dRef.current = engine3d;
-        engine3d.start();
-        setPaused(false);
-
-        return () => {
-          engine3d.destroy();
-          engineRef.current = null;
-          engine3dRef.current = null;
-        };
-      } catch {
-        setRenderMode('2d');
-        return;
-      }
-    } else {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const engine2d = new MilitaryBattleEngine(canvas, currentSettings, currentStats, audio, {
+    try {
+      const ng = new NextGenMilitaryEngine(mount, currentSettings, currentStats, audio, {
         onHudUpdate: (snapshot) => setHud(snapshot),
         onStatsChange: (stats) => saveStats(stats),
-        onMapAutoChange: (mapId) => {
-          setSettings((prev) => {
-            const next = { ...prev, mapId };
-            saveSettings(next);
-            return next;
-          });
+        onTelemetry: (st, rt, manifest, bldManifest) => {
+          setSimTelemetry(st);
+          setRenderTelemetry(rt);
+          setAssetManifest(manifest);
+          setBuildingManifest(bldManifest);
         },
+        onBenchmarkProgress: (active, progress, report) => {
+          setBenchActive(active);
+          setBenchProgress(progress);
+          if (report) setBenchReport(report);
+        },
+        onRadarUpdate: (radar) => {
+          const rc = radarCanvasRef.current;
+          if (!rc) return;
+          const ctx = rc.getContext('2d');
+          if (!ctx) return;
+          const w = rc.width;
+          const h = rc.height;
+          const toX = (wx: number) => ((wx + THEATER_W * 0.5) / THEATER_W) * w;
+          const toY = (wz: number) => ((wz + THEATER_D * 0.5) / THEATER_D) * h;
+
+          ctx.fillStyle =
+            radar.mapId === 'desert'
+              ? '#261f14'
+              : radar.mapId === 'winter'
+              ? '#16202a'
+              : radar.mapId === 'urban'
+              ? '#171b1e'
+              : '#111a14';
+          ctx.fillRect(0, 0, w, h);
+
+          if (theaterHasRiver(radar.mapId)) {
+            ctx.strokeStyle = radar.mapId === 'winter' ? '#4d7796' : '#1d5678';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            for (let z = -THEATER_D * 0.5; z <= THEATER_D * 0.5; z += 60) {
+              const px = toX(theaterRiverCenterX(z, radar.mapId));
+              const py = toY(z);
+              if (z === -THEATER_D * 0.5) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.stroke();
+          }
+
+          ctx.strokeStyle = '#3b4248';
+          ctx.lineWidth = 1.5;
+          for (const hz of HIGHWAY_Z) {
+            const py = toY(hz);
+            ctx.beginPath();
+            ctx.moveTo(toX(-HQ_X), py);
+            ctx.lineTo(toX(HQ_X), py);
+            ctx.stroke();
+          }
+
+          // Rear HQ, Airbase, Artillery Line & Defense Lines (Army IN FRONT protecting Rear HQ)
+          for (const [dir, col] of [
+            [-1, '#dc2626'],
+            [1, '#2563eb'],
+          ] as const) {
+            ctx.fillStyle = col;
+            ctx.fillRect(toX(dir * HQ_X) - 5, toY(0) - 9, 10, 18);
+            // Airbase runway marker
+            ctx.globalAlpha = 0.7;
+            ctx.fillRect(toX(dir * AIRBASE_X) - 5, toY(AIRBASE_Z) - 1.5, 10, 3);
+            ctx.strokeStyle = col;
+            ctx.lineWidth = 1;
+            ctx.globalAlpha = 0.55;
+            ctx.beginPath();
+            ctx.moveTo(toX(dir * DEFENSE_LINE_1_X), toY(-980));
+            ctx.lineTo(toX(dir * DEFENSE_LINE_1_X), toY(980));
+            ctx.moveTo(toX(dir * DEFENSE_LINE_2_X), toY(-920));
+            ctx.lineTo(toX(dir * DEFENSE_LINE_2_X), toY(920));
+            ctx.stroke();
+            ctx.setLineDash([2, 2]);
+            ctx.globalAlpha = 0.35;
+            ctx.beginPath();
+            ctx.moveTo(toX(dir * ARTILLERY_LINE_X), toY(-880));
+            ctx.lineTo(toX(dir * ARTILLERY_LINE_X), toY(880));
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.globalAlpha = 1;
+          }
+
+          for (const u of radar.units) {
+            ctx.fillStyle = u.team === 'red' ? '#ff6b6b' : '#60a5fa';
+            ctx.fillRect(toX(u.x) - 1, toY(u.z) - 1, u.heavy ? 2.6 : 1.7, u.heavy ? 2.6 : 1.7);
+          }
+
+          // Hottest firefight marker (subtle amber bracket)
+          const hx = toX(radar.hotX);
+          const hy = toY(radar.hotZ);
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.8)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+          ctx.stroke();
+
+          const cx = toX(radar.camX);
+          const cy = toY(radar.camZ);
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.1;
+          ctx.strokeRect(cx - 5, cy - 3.5, 10, 7);
+        },
+        onDirectorLabel: (label) => setDirectorLabel(label),
+        onWebglLost: () => setWebglLost(true),
         getViewerCount: () => adapter.getViewerCount(),
       });
-      engineRef.current = engine2d;
-      engine3dRef.current = null;
-      engine2d.start();
+      engineRef.current = ng;
+      setWebglLost(false);
+      setNextGenCamPreset('director');
+      ng.start();
       setPaused(false);
-
       return () => {
-        engine2d.destroy();
+        ng.destroy();
         engineRef.current = null;
       };
+    } catch (err) {
+      console.error('[NextGenEngine] Init failed:', err);
+      setWebglLost(true);
+      return;
     }
-  }, [renderMode]);
+  }, []);
 
   // Realistic Live Stream Simulator loop (sends real TikFinity-format events through the adapter!)
   useEffect(() => {
@@ -607,16 +527,32 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [settingsOpen]);
 
-  const handleUpdateSettings = (next: GameSettings) => {
+  const handleUpdateSettings = useCallback((next: GameSettings) => {
     setSettings(next);
     saveSettings(next);
     engineRef.current?.updateSettings(next);
     adapterRef.current?.updateSettings(next);
-  };
+  }, []);
 
-  const handleSelectMap = (mapId: MapId) => {
-    handleUpdateSettings({ ...settings, mapId });
-  };
+  const handleSelectMap = useCallback((mapId: MapId) => {
+    setSettings((prev) => {
+      const next = { ...prev, mapId };
+      saveSettings(next);
+      engineRef.current?.updateSettings(next);
+      adapterRef.current?.updateSettings(next);
+      return next;
+    });
+  }, []);
+
+  const handleSelectArmyPreset = useCallback((preset: InitialArmyPreset) => {
+    setSettings((prev) => {
+      const next = { ...prev, initialArmyPreset: preset };
+      saveSettings(next);
+      adapterRef.current?.updateSettings(next);
+      return next;
+    });
+    engineRef.current?.setInitialArmyPreset(preset);
+  }, []);
 
   const handleToggleNight = () => {
     handleUpdateSettings({
@@ -637,21 +573,28 @@ export default function App() {
     });
   };
 
-  const handleSpawn = (team: Team, unit: UnitType, sender: string, count = 1) => {
+  const handleSpawn = useCallback((team: Team, unit: UnitType, sender: string, count = 1) => {
     audioRef.current?.unlock();
     engineRef.current?.enqueueSpawn({ team, unit, count, sender, source: 'manual' });
-  };
+  }, []);
 
-  const handleStressWave = (team: Team) => {
+  const handleStressWave = useCallback((team: Team) => {
     audioRef.current?.unlock();
     engineRef.current?.triggerStressWave(team);
-  };
+  }, []);
 
-  const handleTogglePause = () => {
-    const next = !paused;
-    setPaused(next);
-    engineRef.current?.setPaused(next);
-  };
+  const handleToggleSim = useCallback(() => {
+    audioRef.current?.unlock();
+    setSimActive((v) => !v);
+  }, []);
+
+  const handleTogglePause = useCallback(() => {
+    setPaused((prev) => {
+      const next = !prev;
+      engineRef.current?.setPaused(next);
+      return next;
+    });
+  }, []);
 
   const handleStartPrep = (mins: 1 | 2 | 3) => {
     audioRef.current?.unlock();
@@ -668,15 +611,85 @@ export default function App() {
     engineRef.current?.startBattleNow();
   };
 
-  const handleRestartRound = () => {
+  const handleRestartRound = useCallback(() => {
     setPaused(false);
     engineRef.current?.setPaused(false);
     engineRef.current?.restartRound();
-  };
+  }, []);
 
-  const handleResetWins = () => {
+  const handleResetWins = useCallback(() => {
     engineRef.current?.resetMatchCounters();
-  };
+  }, []);
+
+  const handleChangeDoctrine = useCallback((team: Team, doc: BattleDoctrine) => {
+    if (team === 'red') setRedDoctrine(doc);
+    else setBlueDoctrine(doc);
+    engineRef.current?.setDoctrine(team, doc);
+  }, []);
+
+  const handleRunBenchmark = useCallback((units: number) => {
+    engineRef.current?.runBenchmark(units);
+  }, []);
+
+  const handleSelectCamera = useCallback((preset: NextGenCameraPreset) => {
+    setNextGenCamPreset(preset);
+    engineRef.current?.setCameraPreset(preset);
+  }, []);
+
+  const handleOpenDiscovery = useCallback((slot?: AssetSlotId, cat?: AssetCategoryFilter) => {
+    if (slot) setDiscoveryUnit(slot);
+    setDiscoveryCategory(cat);
+    setDiscoveryOpen(true);
+  }, []);
+
+  const handleClearAsset = useCallback((slot: AssetSlotId) => {
+    void engineRef.current?.clearCustomAsset(slot);
+    bumpThumbVersion(slot);
+  }, [bumpThumbVersion]);
+
+  const handleRotateUnit = useCallback((unit: UnitType) => {
+    engineRef.current?.rotateUnit90(unit);
+  }, []);
+
+  const handleUploadGlb = useCallback((slot: AssetSlotId, file: File) => {
+    void (async () => {
+      const packed = await importLocalModelFile(file);
+      const id = `upload-${Date.now()}`;
+      const cleanName = file.name.replace(/\.(glb|gltf|zip)$/i, '');
+      const localAsset = {
+        id,
+        name: cleanName,
+        source: 'upload' as const,
+        sourceUrl: '',
+        author: 'استيراد محلي',
+        licenseLabel: 'ملف محلي',
+        licenseSlug: 'user-local',
+        commercialAllowed: true,
+        attributionRequired: false,
+        attributionText: 'ملف مستورد محلياً بواسطة المستخدم',
+        thumbnailUrl: '',
+        glbBuffer: packed.glbBuffer,
+        byteSize: packed.byteSize,
+        triangles: packed.triangles,
+        hasPbrMaps: packed.hasPbrMaps,
+        assignedUnitType: slot,
+        savedAt: Date.now(),
+      };
+      await saveAssetToLibrary(localAsset, slot);
+      await saveSlotToProjectFiles(slot, localAsset);
+      const thumbBlob = await captureGlbThumbnailWebp(packed.glbBuffer);
+      if (thumbBlob) {
+        await uploadSlotThumbnail(slot, thumbBlob);
+      }
+      await engineRef.current?.loadAssetBuffer(slot, packed.glbBuffer, {
+        fileName: file.name,
+        assetId: id,
+        source: 'استيراد محلي',
+        licenseLabel: 'ملف محلي',
+      });
+      bumpThumbVersion(slot);
+    })();
+  }, [bumpThumbVersion]);
 
   const redPct = Math.max(0, Math.min(100, (hud.redBaseHp / hud.redBaseMaxHp) * 100));
   const bluePct = Math.max(0, Math.min(100, (hud.blueBaseHp / hud.blueBaseMaxHp) * 100));
@@ -730,35 +743,12 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <div className="flex items-center overflow-hidden rounded-lg border border-[#263139] bg-[#161e23]">
-                {([
-                  ['nextgen', 'ECS'],
-                  ['3d', '3D'],
-                  ['2d', '2D'],
-                ] as const).map(([mId, mLabel]) => (
-                  <button
-                    key={mId}
-                    type="button"
-                    onClick={() => setRenderMode(mId)}
-                    className={`flex items-center gap-1 whitespace-nowrap px-2.5 py-1.5 text-xs font-semibold transition-colors ${
-                      renderMode === mId
-                        ? mId === 'nextgen'
-                          ? 'bg-amber-500/20 text-amber-200'
-                          : 'bg-emerald-500/20 text-emerald-200'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                    title={
-                      mId === 'nextgen'
-                        ? 'المعمارية الجديدة: محاكاة SoA مفصولة + GPU Instancing + LOD + GLB/PBR'
-                        : mId === '3d'
-                        ? 'العرض ثلاثي الأبعاد القديم (Legacy)'
-                        : 'العرض ثنائي الأبعاد 2D'
-                    }
-                  >
-                    {mId === 'nextgen' && <Box className="h-3.5 w-3.5" />}
-                    <span>{mLabel}</span>
-                  </button>
-                ))}
+              <div
+                className="flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-semibold text-amber-200"
+                title="محرك ECS نقي: محاكاة SoA مفصولة + GPU Instancing + LOD + GLB/PBR"
+              >
+                <Box className="h-3.5 w-3.5" />
+                <span>ECS</span>
               </div>
 
               <button
@@ -894,6 +884,7 @@ export default function App() {
                     {hud.redReserveCount > 0 && (
                       <span className="text-slate-500"> (احتياط {hud.redReserveCount.toLocaleString('en-US')})</span>
                     )}
+                    <span className="text-red-300/90"> · تصفية {(hud.redKills ?? 0).toLocaleString('en-US')}</span>
                   </span>
                   {hud.redMvp && (
                     <span className="truncate text-amber-300">MVP: {hud.redMvp.name}</span>
@@ -951,6 +942,7 @@ export default function App() {
                     {hud.blueReserveCount > 0 && (
                       <span className="text-slate-500"> (احتياط {hud.blueReserveCount.toLocaleString('en-US')})</span>
                     )}
+                    <span className="text-blue-300/90"> · تصفية {(hud.blueKills ?? 0).toLocaleString('en-US')}</span>
                   </span>
                   {hud.blueMvp && (
                     <span className="truncate text-amber-300">MVP: {hud.blueMvp.name}</span>
@@ -960,39 +952,43 @@ export default function App() {
             </div>
           </div>
 
-          {/* 16:9 Grand Battlefield Viewport (NextGen ECS, Legacy 3D, or 2D Canvas) */}
+          {/* 16:9 Grand Battlefield Viewport (Pure ECS + WebGL Instanced Renderer) */}
           <div className="relative aspect-[16/9] w-full bg-[#151b1f]">
-            {renderMode === '3d' || renderMode === 'nextgen' ? (
-              <div ref={mount3dRef} className="h-full w-full cursor-grab active:cursor-grabbing" />
-            ) : (
-              <canvas ref={canvasRef} className="block h-full w-full" />
-            )}
+            <div ref={mount3dRef} className="h-full w-full cursor-grab active:cursor-grabbing" />
 
-            {/* Static Smart Director Camera Badge for BOTH NextGen and Legacy 3D (No backdrop-blur, no pulsing dots!) */}
-            {((renderMode === 'nextgen' && directorLabel) ||
-              (renderMode === '3d' && cameraPreset === 'director' && directorLabel)) &&
-              hud.phase !== 'VICTORY_COUNTDOWN' && (
+            {webglLost && (
+              <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-[#0c1013]/92 p-6 text-center">
+                <h2 className="text-lg font-extrabold text-amber-300">
+                  تم فقدان سياق الرسوميات (WebGL)
+                </h2>
+                <p className="max-w-md text-xs text-slate-300">
+                  تأكد من تفعيل تسريع الرسوميات في المتصفح ثم أعد تحميل الصفحة لاستعادة المعركة.
+                </p>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (renderMode === 'nextgen') {
-                      setNextGenCamPreset('director');
-                      nextGenRef.current?.setCameraPreset('director');
-                    } else {
-                      setCameraPreset('director');
-                      engine3dRef.current?.setCameraPreset('director');
-                    }
-                  }}
-                  title="اضغط للعودة الفورية إلى المخرج الذكي"
-                  className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-[#0c1013]/88 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition-colors hover:border-amber-400/70"
+                  onClick={() => window.location.reload()}
+                  className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-amber-500"
                 >
-                  <Camera className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                  <span>{directorLabel}</span>
+                  إعادة تحميل المحرك
                 </button>
-              )}
+              </div>
+            )}
+
+            {/* Static Smart Director Camera Badge (No backdrop-blur, no pulsing dots!) */}
+            {directorLabel && hud.phase !== 'VICTORY_COUNTDOWN' && !webglLost && (
+              <button
+                type="button"
+                onClick={() => handleSelectCamera('director')}
+                title="اضغط للعودة الفورية إلى المخرج الذكي"
+                className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-[#0c1013]/88 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition-colors hover:border-amber-400/70"
+              >
+                <Camera className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>{directorLabel}</span>
+              </button>
+            )}
 
             {/* Compact Interactive Tactical Mini-Map Radar (zero React re-renders, click to jump camera!) */}
-            {(renderMode === '3d' || renderMode === 'nextgen') && !streamerMode && hud.phase !== 'VICTORY_COUNTDOWN' && (
+            {!streamerMode && hud.phase !== 'VICTORY_COUNTDOWN' && !webglLost && (
               <div className="absolute bottom-2.5 left-2.5 z-10 overflow-hidden rounded-md border border-[#2f3b44] bg-[#0b0f12]/90 shadow-lg">
                 <canvas
                   ref={radarCanvasRef}
@@ -1003,21 +999,15 @@ export default function App() {
                     const rect = e.currentTarget.getBoundingClientRect();
                     const nx = (e.clientX - rect.left) / rect.width;
                     const ny = (e.clientY - rect.top) / rect.height;
-                    if (renderMode === 'nextgen') {
-                      const wx = (nx - 0.5) * THEATER_W;
-                      const wz = (ny - 0.5) * THEATER_D;
-                      nextGenRef.current?.panCameraToWorld(wx, wz);
-                    } else {
-                      const wx = (nx - 0.5) * WORLD_3D_W;
-                      const wz = (ny - 0.5) * WORLD_3D_D;
-                      engine3dRef.current?.panCameraToWorld(wx, wz);
-                    }
+                    const wx = (nx - 0.5) * THEATER_W;
+                    const wz = (ny - 0.5) * THEATER_D;
+                    engineRef.current?.panCameraToWorld(wx, wz);
                   }}
                   className="block cursor-crosshair"
                 />
                 <div className="flex items-center justify-between border-t border-[#1f2930] px-1.5 py-0.5 text-[9px] font-semibold text-slate-400">
                   <span className="text-red-400">أحمر</span>
-                  <span>{renderMode === 'nextgen' ? 'رادار 4×2.4 كم' : 'رادار الجبهة (اضغط للتنقل)'}</span>
+                  <span>رادار 5.6×3.2 كم</span>
                   <span className="text-blue-400">أزرق</span>
                 </div>
               </div>
@@ -1053,6 +1043,22 @@ export default function App() {
                 {hud.phase === 'LOBBY' ? (
                   <>
                     <span className="text-xs font-bold text-amber-200">تهيئة الجيش:</span>
+                    <div className="flex items-center gap-1 rounded-md bg-[#141a1f] p-0.5">
+                      {INITIAL_ARMY_PRESETS.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => handleSelectArmyPreset(p.id)}
+                          className={`rounded px-2 py-1 text-[11px] font-bold transition-colors ${
+                            (settings.initialArmyPreset ?? 'small') === p.id
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
                     <div className="flex items-center gap-1 rounded-md bg-[#141a1f] p-0.5">
                       {([1, 2, 3] as const).map((m) => (
                         <button
@@ -1169,54 +1175,31 @@ export default function App() {
             )}
           </div>
 
-          {/* 3D / NextGen Quick Camera Preset Strip */}
-          {(renderMode === '3d' || renderMode === 'nextgen') && !streamerMode && (
+          {/* Pure ECS Quick Camera Preset Strip */}
+          {!streamerMode && (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1f2930] bg-[#101518] px-3 py-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="flex items-center gap-1 pl-1 text-[11px] font-bold text-slate-400">
                   <Camera className="h-3.5 w-3.5" />
                   الكاميرا:
                 </span>
-                {renderMode === 'nextgen'
-                  ? NEXTGEN_QUICK_CAMERAS.map((btn) => (
-                      <button
-                        key={btn.id}
-                        type="button"
-                        onClick={() => {
-                          setNextGenCamPreset(btn.id);
-                          nextGenRef.current?.setCameraPreset(btn.id);
-                        }}
-                        className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                          nextGenCamPreset === btn.id
-                            ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
-                            : 'border-[#263139] bg-[#161e23] text-slate-300 hover:bg-[#1f2930]'
-                        }`}
-                      >
-                        {btn.label}
-                      </button>
-                    ))
-                  : CAMERA_PRESET_BUTTONS.map((btn) => (
-                      <button
-                        key={btn.id}
-                        type="button"
-                        onClick={() => {
-                          setCameraPreset(btn.id);
-                          engine3dRef.current?.setCameraPreset(btn.id);
-                        }}
-                        className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                          cameraPreset === btn.id
-                            ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
-                            : 'border-[#263139] bg-[#161e23] text-slate-300 hover:bg-[#1f2930]'
-                        }`}
-                      >
-                        {btn.label}
-                      </button>
-                    ))}
+                {NEXTGEN_QUICK_CAMERAS.map((btn) => (
+                  <button
+                    key={btn.id}
+                    type="button"
+                    onClick={() => handleSelectCamera(btn.id)}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      nextGenCamPreset === btn.id
+                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                        : 'border-[#263139] bg-[#161e23] text-slate-300 hover:bg-[#1f2930]'
+                    }`}
+                  >
+                    {btn.label}
+                  </button>
+                ))}
               </div>
               <div className="hidden text-[10px] text-slate-400 xl:block">
-                {renderMode === 'nextgen'
-                  ? 'اسحب للتدوير • زر يمين للتحريك • عجلة الماوس للتقريب • اضغط الرادار للانتقال السريع'
-                  : 'اسحب للتدوير • زر يمين للتحريك • عجلة الماوس للتقريب • اضغط الثكنات / مستودع المدرّعات / بطارية المدفعية / مهابِط H'}
+                اسحب للتدوير • زر يمين للتحريك • عجلة الماوس للتقريب • اضغط الرادار للانتقال السريع
               </div>
             </div>
           )}
@@ -1350,15 +1333,14 @@ export default function App() {
             simActive={simActive}
             currentMapId={hud.mapId}
             onSelectMap={handleSelectMap}
-            onToggleSim={() => {
-              audioRef.current?.unlock();
-              setSimActive((v) => !v);
-            }}
+            onToggleSim={handleToggleSim}
             onTogglePause={handleTogglePause}
             onRestartRound={handleRestartRound}
             onResetWins={handleResetWins}
             onSpawn={handleSpawn}
             onStressWave={handleStressWave}
+            thumbVersions={thumbVersions}
+            baseThumbVersion={baseThumbVersion}
           />
         )}
       </main>
@@ -1378,7 +1360,7 @@ export default function App() {
         }
         onResetWins={handleResetWins}
       />
-      {renderMode === 'nextgen' && !streamerMode && (
+      {!streamerMode && (
         <NextGenHudOverlay
           simTelemetry={simTelemetry}
           renderTelemetry={renderTelemetry}
@@ -1389,61 +1371,15 @@ export default function App() {
           benchReport={benchReport}
           redDoctrine={redDoctrine}
           blueDoctrine={blueDoctrine}
-          onChangeDoctrine={(team, doc) => {
-            if (team === 'red') setRedDoctrine(doc);
-            else setBlueDoctrine(doc);
-            nextGenRef.current?.setDoctrine(team, doc);
-          }}
-          onRunBenchmark={(units) => nextGenRef.current?.runBenchmark(units)}
-          onSelectCamera={(preset) => {
-            setNextGenCamPreset(preset);
-            nextGenRef.current?.setCameraPreset(preset);
-          }}
-          onUploadGlb={(slot, file) => {
-            void (async () => {
-              const packed = await importLocalModelFile(file);
-              const id = `upload-${Date.now()}`;
-              const cleanName = file.name.replace(/\.(glb|gltf|zip)$/i, '');
-              const localAsset = {
-                id,
-                name: cleanName,
-                source: 'upload' as const,
-                sourceUrl: '',
-                author: 'استيراد محلي',
-                licenseLabel: 'ملف محلي',
-                licenseSlug: 'user-local',
-                commercialAllowed: true,
-                attributionRequired: false,
-                attributionText: 'ملف مستورد محلياً بواسطة المستخدم',
-                thumbnailUrl: '',
-                glbBuffer: packed.glbBuffer,
-                byteSize: packed.byteSize,
-                triangles: packed.triangles,
-                hasPbrMaps: packed.hasPbrMaps,
-                assignedUnitType: slot,
-                savedAt: Date.now(),
-              };
-              await saveAssetToLibrary(localAsset, slot);
-              void saveSlotToProjectFiles(slot, localAsset);
-              await nextGenRef.current?.loadAssetBuffer(slot, packed.glbBuffer, {
-                fileName: file.name,
-                assetId: id,
-                source: 'استيراد محلي',
-                licenseLabel: 'ملف محلي',
-              });
-            })();
-          }}
-          onOpenDiscovery={(slot, cat) => {
-            if (slot) setDiscoveryUnit(slot);
-            setDiscoveryCategory(cat);
-            setDiscoveryOpen(true);
-          }}
-          onClearAsset={(slot) => {
-            void nextGenRef.current?.clearCustomAsset(slot);
-          }}
-          onRotateUnit={(unit) => {
-            nextGenRef.current?.rotateUnit90(unit);
-          }}
+          onChangeDoctrine={handleChangeDoctrine}
+          onRunBenchmark={handleRunBenchmark}
+          onSelectCamera={handleSelectCamera}
+          onUploadGlb={handleUploadGlb}
+          onOpenDiscovery={handleOpenDiscovery}
+          onClearAsset={handleClearAsset}
+          onRotateUnit={handleRotateUnit}
+          thumbVersions={thumbVersions}
+          baseThumbVersion={baseThumbVersion}
         />
       )}
       <AssetDiscoveryModal
@@ -1452,8 +1388,9 @@ export default function App() {
         initialCategory={discoveryCategory}
         onClose={() => setDiscoveryOpen(false)}
         onAssetApplied={async (slot, glbBuffer, meta) => {
-          await nextGenRef.current?.loadAssetBuffer(slot, glbBuffer, meta);
+          await engineRef.current?.loadAssetBuffer(slot, glbBuffer, meta);
         }}
+        onThumbnailUpdated={bumpThumbVersion}
       />
     </div>
   );

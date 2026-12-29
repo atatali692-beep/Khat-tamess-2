@@ -1,4 +1,4 @@
-import type { MapId, Team, UnitType } from '../../game/types';
+import type { InitialArmyPreset, MapId, Team, UnitType } from '../../game/types';
 import { SpatialHashGrid } from './spatialGrid';
 import {
   AIRBASE_X,
@@ -14,8 +14,12 @@ import {
   DEFENSE_LINE_2_X,
   FLANK_NORTH_Z,
   FLANK_SOUTH_Z,
+  getAirbaseLaunchPos,
+  getArtilleryBatterySlots,
   getDefenseLineX,
+  getGroundSpawnAnchor,
   getRearHqPos,
+  getSamBatterySlots,
   HIGHWAY_Z,
   HQ_X,
   isInTheaterRiver,
@@ -114,6 +118,10 @@ export class MilitarySimulation {
   public readonly squadId = new Int32Array(MAX_SIM_ENTITIES);
   public readonly jetPassPhase = new Uint8Array(MAX_SIM_ENTITIES); // 0 inbound, 1 outbound pull-up
   public readonly jetSalvoLeft = new Uint8Array(MAX_SIM_ENTITIES);
+  public readonly rallyX = new Float32Array(MAX_SIM_ENTITIES);
+  public readonly rallyZ = new Float32Array(MAX_SIM_ENTITIES);
+  public readonly deployPhase = new Uint8Array(MAX_SIM_ENTITIES); // 0 active, 1 gate->parade, 2 jet runway takeoff, 3 heli pad liftoff
+  public readonly pitch = new Float32Array(MAX_SIM_ENTITIES);
 
   // Free-list slot allocator (zero GC)
   private readonly freeList = new Int32Array(MAX_SIM_ENTITIES);
@@ -185,6 +193,8 @@ export class MilitarySimulation {
   public buildingsDirty = false;
   public simTime = 0;
   public destroyedTotal = 0;
+  public redLosses = 0;
+  public blueLosses = 0;
   public lastSimStepMs = 0;
   public lastSpatialQueries = 0;
   public activeUnits = 0;
@@ -205,6 +215,10 @@ export class MilitarySimulation {
   private readonly tmpOrderCounts = new Int32Array(9);
   private lastAnticipationAt = -10;
   private readonly objAnnounced = new Uint8Array(3);
+  private samSlotCursor = [0, 0];
+  private artSlotCursor = [0, 0];
+  private laneRoundRobin = [0, 0];
+  private readonly spawnBayCursor = new Int32Array(6);
 
   constructor(config: SimInitConfig) {
     this.mapId = config.mapId;
@@ -329,6 +343,10 @@ export class MilitarySimulation {
     this.projTargetType.fill(0);
     this.jetPassPhase.fill(0);
     this.jetSalvoLeft.fill(0);
+    this.deployPhase.fill(0);
+    this.pitch.fill(0);
+    this.rallyX.fill(0);
+    this.rallyZ.fill(0);
     for (let i = 0; i < MAX_SIM_ENTITIES; i++) {
       this.freeList[i] = MAX_SIM_ENTITIES - 1 - i;
     }
@@ -346,6 +364,8 @@ export class MilitarySimulation {
     this.lastAnticipationAt = -10;
     this.simTime = 0;
     this.destroyedTotal = 0;
+    this.redLosses = 0;
+    this.blueLosses = 0;
     this.activeUnits = 0;
     this.redAlive = 0;
     this.blueAlive = 0;
@@ -354,7 +374,159 @@ export class MilitarySimulation {
     this.nextSquadId = 1;
     this.lastSpawnSquadId = -1;
     this.lastSpawnCount = 0;
+    this.samSlotCursor = [0, 0];
+    this.artSlotCursor = [0, 0];
+    this.laneRoundRobin = [0, 0];
+    this.spawnBayCursor.fill(0);
     this.rebuildBuildings();
+  }
+
+  /**
+   * Returns live strategic building counts so destroying barracks/depots/watchtowers
+   * meaningfully alters reinforcement speed and defensive coverage.
+   */
+  public getTeamBuildingStatus(team: Team): {
+    barracks: number;
+    depots: number;
+    watchtowers: number;
+    bunkers: number;
+  } {
+    let barracks = 0;
+    let depots = 0;
+    let watchtowers = 0;
+    let bunkers = 0;
+    for (let i = 0; i < this.buildings.length; i++) {
+      const b = this.buildings[i];
+      if (!b.alive || b.team !== team) continue;
+      if (b.slot === 'barracks') barracks++;
+      else if (b.slot === 'depot') depots++;
+      else if (b.slot === 'watchtower') watchtowers++;
+      else if (b.slot === 'bunker') bunkers++;
+    }
+    return { barracks, depots, watchtowers, bunkers };
+  }
+
+  /**
+   * Pushes ground coordinates cleanly outside any intact building footprint so units
+   * NEVER spawn inside or clip directly through HQ, bunkers, barracks, or depots.
+   */
+  private pushOutOfBuildings(x: number, z: number, unitRadius: number): { x: number; z: number } {
+    let rx = x;
+    let rz = z;
+    for (let i = 0; i < this.buildings.length; i++) {
+      const b = this.buildings[i];
+      if (!b.alive) continue;
+      const minD = b.radius + unitRadius + 4;
+      const dx = rx - b.x;
+      const dz = rz - b.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < minD * minD) {
+        const d = Math.sqrt(d2) || 0.01;
+        rx = b.x + (dx / d) * minD;
+        rz = b.z + (dz / d) * minD;
+      }
+    }
+    return { x: rx, z: rz };
+  }
+
+  /**
+   * Finds the front door/gate apron of a team's nearest surviving barracks (infantry/RPG)
+   * or armored depot (APC/tank), falling back safely to the surviving HQ command gate.
+   */
+  private getSurvivingGatePos(team: Team, unit: UnitType, laneZ: number): { x: number; z: number } {
+    const forwardDir = team === 'red' ? 1 : -1;
+    const preferred: SimBuildingState['slot'][] =
+      unit === 'infantry' || unit === 'rpg'
+        ? ['barracks', 'hq_command']
+        : ['depot', 'barracks', 'hq_command'];
+    for (const slot of preferred) {
+      let best: SimBuildingState | null = null;
+      let bestDz = Infinity;
+      for (let i = 0; i < this.buildings.length; i++) {
+        const b = this.buildings[i];
+        if (!b.alive || b.team !== team || b.slot !== slot) continue;
+        const dz = Math.abs(b.z - laneZ);
+        if (dz < bestDz) {
+          bestDz = dz;
+          best = b;
+        }
+      }
+      if (best) {
+        return {
+          x: best.x + forwardDir * (best.radius + (unit === 'tank' || unit === 'apc' ? 24 : 16)),
+          z: best.z,
+        };
+      }
+    }
+    const hq = getRearHqPos(team);
+    return { x: hq.x + forwardDir * 68, z: hq.z };
+  }
+
+  /**
+   * Dynamically reserves a non-occupied parade-ground bay near the base (eliminates 3x3 wraparound overlap!).
+   */
+  private findFreeParadeAnchor(
+    team: Team,
+    unit: UnitType,
+    laneIdx: number,
+    ownsLaneObj: boolean,
+    startCursor: number
+  ): { x: number; z: number; usedSlot: number } {
+    const teamCode = team === 'red' ? TEAM_RED : TEAM_BLUE;
+    const maxBays = 18;
+    const clearR2 = (unit === 'tank' || unit === 'apc' ? 68 : 48) ** 2;
+    for (let attempt = 0; attempt < maxBays; attempt++) {
+      const slot = (startCursor + attempt) % maxBays;
+      const cand = getGroundSpawnAnchor(team, unit, laneIdx, ownsLaneObj, slot);
+      let occupied = false;
+      for (let i = 0; i < this.highWaterMark; i++) {
+        if (!this.alive[i] || this.team[i] !== teamCode || this.isAir[i]) continue;
+        const dx = this.posX[i] - cand.x;
+        const dz = this.posZ[i] - cand.z;
+        if (dx * dx + dz * dz < clearR2) {
+          occupied = true;
+          break;
+        }
+        const rx = this.rallyX[i] - cand.x;
+        const rz = this.rallyZ[i] - cand.z;
+        if (this.deployPhase[i] === 1 && rx * rx + rz * rz < clearR2) {
+          occupied = true;
+          break;
+        }
+      }
+      if (!occupied) {
+        return { x: cand.x, z: cand.z, usedSlot: slot };
+      }
+    }
+    const fallback = getGroundSpawnAnchor(team, unit, laneIdx, ownsLaneObj, startCursor % maxBays);
+    return { x: fallback.x, z: fallback.z, usedSlot: startCursor };
+  }
+
+  /**
+   * Smart Lane Balancer: chooses the lane (0=North, 1=Center, 2=South) with the
+   * highest enemy pressure minus friendly presence so reinforcements act intelligently.
+   */
+  private pickSmartLane(team: Team): number {
+    const teamCode = team === 'red' ? TEAM_RED : TEAM_BLUE;
+    const pressure = [0, 0, 0];
+    for (let i = 0; i < this.highWaterMark; i++) {
+      if (!this.alive[i] || this.isAir[i]) continue;
+      const l = this.lane[i] % 3;
+      const w = this.unitType[i] === 3 ? 3 : this.unitType[i] === 2 ? 2 : 1;
+      pressure[l] += this.team[i] === teamCode ? -w * 0.7 : w;
+    }
+    const start = this.laneRoundRobin[teamCode] % 3;
+    this.laneRoundRobin[teamCode] = (start + 1) % 3;
+    let bestLane = start;
+    let bestScore = pressure[start];
+    for (let k = 1; k < 3; k++) {
+      const l = (start + k) % 3;
+      if (pressure[l] > bestScore + 1.5) {
+        bestScore = pressure[l];
+        bestLane = l;
+      }
+    }
+    return bestLane;
   }
 
   public setMap(mapId: MapId): void {
@@ -411,8 +583,13 @@ export class MilitarySimulation {
     this.orderState[id] = OrderState.DESTROYED;
     this.freeList[this.freeTop++] = id;
     this.destroyedTotal++;
-    if (t === TEAM_RED) this.redAlive = Math.max(0, this.redAlive - 1);
-    else this.blueAlive = Math.max(0, this.blueAlive - 1);
+    if (t === TEAM_RED) {
+      this.redAlive = Math.max(0, this.redAlive - 1);
+      this.redLosses++;
+    } else {
+      this.blueAlive = Math.max(0, this.blueAlive - 1);
+      this.blueLosses++;
+    }
     this.activeUnits = this.redAlive + this.blueAlive;
 
     // Emit real destruction event for VFX, persistent wrecks/craters, Smart Director, & Audio
@@ -453,6 +630,7 @@ export class MilitarySimulation {
       customCenterX?: number;
       customCenterZ?: number;
       silentEvent?: boolean;
+      instantParade?: boolean;
     }
   ): number {
     const teamCode = team === 'red' ? TEAM_RED : TEAM_BLUE;
@@ -462,8 +640,7 @@ export class MilitarySimulation {
     const stats = SIM_UNIT_STATS[typeIdx];
     const squadId = this.nextSquadId++;
 
-    const laneIdx = options?.laneIndex ?? Math.floor(this.rand() * 3);
-    const axisZ = HIGHWAY_Z[Math.max(0, Math.min(2, laneIdx))];
+    const laneIdx = options?.laneIndex ?? this.pickSmartLane(team);
     const formation =
       options?.formation ??
       (type === 'tank'
@@ -474,25 +651,47 @@ export class MilitarySimulation {
         ? FormationType.LINE
         : FormationType.COLUMN);
 
-    let centerX: number;
-    let centerZ = axisZ + (this.rand() - 0.5) * 220;
+    const ownsLaneObj = this.objectives[Math.max(0, Math.min(2, laneIdx))]?.owner === team;
+    let centerX = 0;
+    let centerZ = 0;
+    let samSlots: { x: number; z: number }[] | null = null;
+    let artSlots: { x: number; z: number }[] | null = null;
+    const useGateExit =
+      !options?.instantParade &&
+      options?.customCenterX === undefined &&
+      !stats.isAir &&
+      !stats.stationary;
+    const gatePos = useGateExit ? this.getSurvivingGatePos(team, type, HIGHWAY_Z[Math.max(0, Math.min(2, laneIdx))]) : null;
 
     if (type === 'jet') {
-      centerX = dir * 980 + (this.rand() - 0.5) * 80;
-      centerZ = (this.rand() - 0.5) * 280;
+      const launch = getAirbaseLaunchPos(team, 'jet');
+      centerX = launch.x;
+      centerZ = launch.z;
     } else if (type === 'heli') {
-      centerX = dir * 880 + (this.rand() - 0.5) * 90;
-      centerZ = (this.rand() - 0.5) * 320;
+      const launch = getAirbaseLaunchPos(team, 'heli');
+      centerX = launch.x;
+      centerZ = launch.z;
     } else if (type === 'sam') {
-      centerX = dir * 800 + (this.rand() - 0.5) * 55;
-      centerZ = Math.max(-460, Math.min(460, axisZ * 0.55 + (this.rand() - 0.5) * 140));
+      samSlots = getSamBatterySlots(team);
+      const first = samSlots[this.samSlotCursor[teamCode] % samSlots.length];
+      centerX = first.x;
+      centerZ = first.z;
     } else if (type === 'artillery') {
-      centerX = dir * 920 + (this.rand() - 0.5) * 55;
-      centerZ = Math.max(-520, Math.min(520, axisZ * 0.65 + (this.rand() - 0.5) * 150));
-    } else if (type === 'tank' || type === 'apc') {
-      centerX = dir * (DEFENSE_LINE_2_X - 160) + (this.rand() - 0.5) * 70;
+      artSlots = getArtilleryBatterySlots(team);
+      const first = artSlots[this.artSlotCursor[teamCode] % artSlots.length];
+      centerX = first.x;
+      centerZ = first.z;
     } else {
-      centerX = dir * (DEFENSE_LINE_1_X - 110) + (this.rand() - 0.5) * 85;
+      const bayKey = teamCode * 3 + Math.max(0, Math.min(2, laneIdx));
+      const cur = this.spawnBayCursor[bayKey];
+      const free = options?.customCenterX === undefined
+        ? this.findFreeParadeAnchor(team, type, laneIdx, ownsLaneObj, cur)
+        : { ...getGroundSpawnAnchor(team, type, laneIdx, ownsLaneObj, 0), usedSlot: 0 };
+      if (options?.customCenterX === undefined) {
+        this.spawnBayCursor[bayKey] = (free.usedSlot + 1) % 18;
+      }
+      centerX = free.x;
+      centerZ = free.z;
     }
 
     if (options?.customCenterX !== undefined) centerX = options.customCenterX;
@@ -508,17 +707,69 @@ export class MilitarySimulation {
       const id = this.allocSlot();
       if (id === -1) break;
 
-      const off = computeFormationOffset(s, count, stats.formationSpacing, formation, forwardDir);
-      let sx = Math.max(-THEATER_HALF_W + 90, Math.min(THEATER_HALF_W - 90, centerX + off.dx));
-      let sz = Math.max(-THEATER_HALF_D + 130, Math.min(THEATER_HALF_D - 130, centerZ + off.dz));
-      // Keep ground units from spawning inside river water
-      if (!stats.isAir && isInTheaterRiver(sx, sz, this.mapId)) {
-        const rx = theaterRiverCenterX(sz, this.mapId);
-        sx = rx + (dir < 0 ? -(RIVER_HALF_WIDTH + 24) : RIVER_HALF_WIDTH + 24);
+      let rallySx: number;
+      let rallySz: number;
+      if (options?.customCenterX === undefined && samSlots) {
+        const slotIdx = this.samSlotCursor[teamCode]++;
+        const slot = samSlots[slotIdx % samSlots.length];
+        const ring = Math.floor(slotIdx / samSlots.length);
+        rallySx = slot.x - dir * ring * 38;
+        rallySz = slot.z + ((slotIdx % 2 === 0 ? 1 : -1) * ring * 32);
+      } else if (options?.customCenterX === undefined && artSlots) {
+        const slotIdx = this.artSlotCursor[teamCode]++;
+        const slot = artSlots[slotIdx % artSlots.length];
+        const ring = Math.floor(slotIdx / artSlots.length);
+        rallySx = slot.x + dir * ring * 44;
+        rallySz = slot.z + ((slotIdx % 2 === 0 ? 1 : -1) * ring * 34);
+      } else {
+        const off = computeFormationOffset(s, count, stats.formationSpacing, formation, forwardDir);
+        rallySx = centerX + off.dx;
+        rallySz = centerZ + off.dz;
       }
+
+      rallySx = Math.max(-THEATER_HALF_W + 120, Math.min(THEATER_HALF_W - 120, rallySx));
+      rallySz = Math.max(-THEATER_HALF_D + 160, Math.min(THEATER_HALF_D - 160, rallySz));
+
+      if (!stats.isAir) {
+        const cleared = this.pushOutOfBuildings(rallySx, rallySz, stats.radius);
+        rallySx = cleared.x;
+        rallySz = cleared.z;
+        if (isInTheaterRiver(rallySx, rallySz, this.mapId)) {
+          const rx = theaterRiverCenterX(rallySz, this.mapId);
+          rallySx = rx + (dir < 0 ? -(RIVER_HALF_WIDTH + 34) : RIVER_HALF_WIDTH + 34);
+        }
+      }
+
+      // Physical starting position: survive gate exit for reinforcements, grounded runway/helipad for aircraft,
+      // or direct parade slot for initial LOBBY armies!
+      let sx = rallySx;
+      let sz = rallySz;
+      let dPhase = 0;
+      if (useGateExit && gatePos) {
+        const spreadCol = (s % 4 - 1.5) * (stats.radius * 2.2);
+        const spreadRow = Math.floor(s / 4) * (stats.radius * 2.3);
+        sx = gatePos.x - forwardDir * spreadRow;
+        sz = gatePos.z + spreadCol;
+        const clearedGate = this.pushOutOfBuildings(sx, sz, stats.radius);
+        sx = clearedGate.x;
+        sz = clearedGate.z;
+        dPhase = 1;
+      } else if (type === 'jet') {
+        sx = centerX - forwardDir * s * 34;
+        sz = centerZ + (s % 2 === 0 ? -1 : 1) * Math.floor(s / 2) * 18;
+        dPhase = options?.instantParade ? 0 : 2;
+      } else if (type === 'heli') {
+        dPhase = options?.instantParade ? 0 : 3;
+      }
+
+      const groundAtSpawn = sampleTerrainHeight(sx, sz, this.mapId);
       const sy = stats.isAir
-        ? sampleTerrainHeight(sx, sz, this.mapId) + stats.cruiseAlt + (s % 3) * 7
-        : sampleTerrainHeight(sx, sz, this.mapId);
+        ? dPhase === 2
+          ? groundAtSpawn + 1.8
+          : dPhase === 3
+          ? groundAtSpawn + 1.2
+          : groundAtSpawn + (type === 'jet' ? 44 : stats.cruiseAlt) + (s % 3) * 8
+        : groundAtSpawn;
 
       this.alive[id] = 1;
       this.team[id] = teamCode;
@@ -529,6 +780,10 @@ export class MilitarySimulation {
       this.targetId[id] = -1;
       this.jetPassPhase[id] = 0;
       this.jetSalvoLeft[id] = type === 'jet' ? 4 : 0;
+      this.deployPhase[id] = dPhase;
+      this.rallyX[id] = rallySx;
+      this.rallyZ[id] = rallySz;
+      this.pitch[id] = 0;
 
       this.posX[id] = sx;
       this.posY[id] = sy;
@@ -536,8 +791,8 @@ export class MilitarySimulation {
       this.velX[id] = 0;
       this.velY[id] = 0;
       this.velZ[id] = 0;
-      this.homeX[id] = sx;
-      this.homeZ[id] = sz;
+      this.homeX[id] = rallySx;
+      this.homeZ[id] = rallySz;
       const startYaw = forwardDir === 1 ? 0 : Math.PI;
       this.yaw[id] = startYaw;
       this.targetYaw[id] = startYaw;
@@ -556,9 +811,9 @@ export class MilitarySimulation {
         this.goalZ[id] = (this.rand() - 0.5) * 320;
       }
 
-      sumX += sx;
+      sumX += rallySx;
       sumY += sy;
-      sumZ += sz;
+      sumZ += rallySz;
       spawned++;
     }
 
@@ -583,83 +838,116 @@ export class MilitarySimulation {
     return spawned;
   }
 
-  public seedInitialArmy(): void {
+  /**
+   * Seeds initial staging armies cleanly by preset:
+   * - 'empty': 0 units (viewers spawn 100% of both armies!)
+   * - 'small' (default): 18 units/team (36 total vanguard standoff)
+   * - 'medium': 56 units/team (112 total balanced clash)
+   */
+  public seedInitialArmy(preset: InitialArmyPreset = 'small'): void {
     this.resetAll();
+    if (preset === 'empty') {
+      this.recountAlive();
+      return;
+    }
+
     for (const team of ['red', 'blue'] as const) {
-      const dir = team === 'red' ? -1 : 1;
-      for (let lane = 0; lane < 3; lane++) {
-        this.spawnSquad(team, 'infantry', 20, {
-          laneIndex: lane,
+      if (preset === 'small') {
+        // Organized vanguard standing cleanly in razor-sharp parade ranks facing the enemy!
+        this.spawnSquad(team, 'infantry', 10, {
+          laneIndex: 1,
           formation: FormationType.LINE,
-          customCenterX: dir * (lane === 1 ? 260 : 380),
-          customCenterZ: HIGHWAY_Z[lane],
           silentEvent: true,
+          instantParade: true,
         });
-        this.spawnSquad(team, 'rpg', 6, {
-          laneIndex: lane,
+        this.spawnSquad(team, 'rpg', 3, {
+          laneIndex: 1,
           formation: FormationType.LINE,
-          customCenterX: dir * (lane === 1 ? 330 : 440),
-          customCenterZ: HIGHWAY_Z[lane],
           silentEvent: true,
+          instantParade: true,
+        });
+        this.spawnSquad(team, 'apc', 2, {
+          laneIndex: 0,
+          formation: FormationType.ECHELON,
+          silentEvent: true,
+          instantParade: true,
+        });
+        this.spawnSquad(team, 'tank', 2, {
+          laneIndex: 1,
+          formation: FormationType.WEDGE,
+          silentEvent: true,
+          instantParade: true,
+        });
+        // Anchored strictly in dedicated stationary rear SAM slot!
+        this.spawnSquad(team, 'sam', 1, {
+          laneIndex: 0,
+          formation: FormationType.LINE,
+          silentEvent: true,
+          instantParade: true,
+        });
+      } else {
+        // 'medium' — 56 balanced units per team (112 total) assembled in Base Staging Yards across all 3 highways
+        for (let lane = 0; lane < 3; lane++) {
+          this.spawnSquad(team, 'infantry', 10, {
+            laneIndex: lane,
+            formation: FormationType.LINE,
+            silentEvent: true,
+            instantParade: true,
+          });
+          this.spawnSquad(team, 'rpg', 3, {
+            laneIndex: lane,
+            formation: FormationType.LINE,
+            silentEvent: true,
+            instantParade: true,
+          });
+        }
+        this.spawnSquad(team, 'apc', 3, {
+          laneIndex: 0,
+          formation: FormationType.ECHELON,
+          silentEvent: true,
+          instantParade: true,
+        });
+        this.spawnSquad(team, 'apc', 3, {
+          laneIndex: 2,
+          formation: FormationType.ECHELON,
+          silentEvent: true,
+          instantParade: true,
+        });
+        this.spawnSquad(team, 'tank', 4, {
+          laneIndex: 1,
+          formation: FormationType.WEDGE,
+          silentEvent: true,
+          instantParade: true,
+        });
+        this.spawnSquad(team, 'tank', 2, {
+          laneIndex: 0,
+          formation: FormationType.WEDGE,
+          silentEvent: true,
+          instantParade: true,
+        });
+        // Artillery & SAM anchored strictly in their rear battery slots!
+        this.spawnSquad(team, 'artillery', 2, {
+          laneIndex: 1,
+          formation: FormationType.LINE,
+          silentEvent: true,
+          instantParade: true,
+        });
+        this.spawnSquad(team, 'sam', 2, {
+          laneIndex: 0,
+          formation: FormationType.LINE,
+          silentEvent: true,
+          instantParade: true,
+        });
+        const heliLaunch = getAirbaseLaunchPos(team, 'heli');
+        this.spawnSquad(team, 'heli', 1, {
+          laneIndex: 1,
+          formation: FormationType.WEDGE,
+          customCenterX: heliLaunch.x,
+          customCenterZ: heliLaunch.z,
+          silentEvent: true,
+          instantParade: true,
         });
       }
-      this.spawnSquad(team, 'apc', 6, {
-        laneIndex: 0,
-        formation: FormationType.ECHELON,
-        customCenterX: dir * 500,
-        customCenterZ: HIGHWAY_Z[0],
-        silentEvent: true,
-      });
-      this.spawnSquad(team, 'apc', 6, {
-        laneIndex: 2,
-        formation: FormationType.ECHELON,
-        customCenterX: dir * 500,
-        customCenterZ: HIGHWAY_Z[2],
-        silentEvent: true,
-      });
-      this.spawnSquad(team, 'tank', 8, {
-        laneIndex: 1,
-        formation: FormationType.WEDGE,
-        customCenterX: dir * 400,
-        customCenterZ: 0,
-        silentEvent: true,
-      });
-      this.spawnSquad(team, 'tank', 4, {
-        laneIndex: 0,
-        formation: FormationType.WEDGE,
-        customCenterX: dir * 560,
-        customCenterZ: HIGHWAY_Z[0],
-        silentEvent: true,
-      });
-      this.spawnSquad(team, 'tank', 4, {
-        laneIndex: 2,
-        formation: FormationType.WEDGE,
-        customCenterX: dir * 560,
-        customCenterZ: HIGHWAY_Z[2],
-        silentEvent: true,
-      });
-      // Active Fire Support Line close enough to engage the contested valley right away
-      this.spawnSquad(team, 'artillery', 4, {
-        laneIndex: 1,
-        formation: FormationType.LINE,
-        customCenterX: dir * 820,
-        customCenterZ: 0,
-        silentEvent: true,
-      });
-      this.spawnSquad(team, 'sam', 4, {
-        laneIndex: 0,
-        formation: FormationType.LINE,
-        customCenterX: dir * 760,
-        customCenterZ: -200,
-        silentEvent: true,
-      });
-      this.spawnSquad(team, 'heli', 3, {
-        laneIndex: 1,
-        formation: FormationType.WEDGE,
-        customCenterX: dir * 500,
-        customCenterZ: 0,
-        silentEvent: true,
-      });
     }
     this.recountAlive();
   }
@@ -752,6 +1040,14 @@ export class MilitarySimulation {
     const enemyHqX = team === 'red' ? HQ_X : -HQ_X;
     const laneZ = HIGHWAY_Z[this.lane[id]];
 
+    // STRICT STATIONARY DOCTRINE: SAM & Artillery NEVER advance into the frontline!
+    if (SIM_UNIT_STATS[uType].stationary) {
+      this.orderState[id] = OrderState.HOLD;
+      this.goalX[id] = this.homeX[id];
+      this.goalZ[id] = this.homeZ[id];
+      return;
+    }
+
     if (this.holdFrontline) {
       this.orderState[id] = OrderState.DEFEND;
       this.goalX[id] = this.homeX[id];
@@ -759,28 +1055,22 @@ export class MilitarySimulation {
       return;
     }
 
-    // Jets always run bombing sweeps toward the enemy frontline or HQ
+    // Jets launch from Airbase runway and execute sweeping bombing passes
     if (uType === 7) {
       this.orderState[id] = OrderState.ATTACK;
-      this.goalX[id] = enemyHqX * 0.65;
-      this.goalZ[id] = (this.rand() - 0.5) * 420;
+      this.goalX[id] = enemyHqX * 0.55;
+      this.goalZ[id] = (this.rand() - 0.5) * 640;
       return;
     }
 
-    // Artillery & SAM dynamically take active support positions instead of sitting dead in rear
-    if (uType === 4 || uType === 5) {
-      const dir = team === 'red' ? -1 : 1;
-      this.orderState[id] = OrderState.ADVANCE;
-      this.goalX[id] = dir * (uType === 5 ? 740 : 680);
-      this.goalZ[id] = uType === 4 ? (laneZ === 0 ? -180 : laneZ * 0.45) : this.homeZ[id] * 0.7;
-      return;
-    }
+    // Small lateral formation offset prevents armies from dogpiling onto 1 pixel
+    const spreadZ = ((id % 9) - 4) * 34;
 
     if (doctrine === 'defense_in_depth') {
       this.orderState[id] = OrderState.DEFEND;
       const lineX = getDefenseLineX(team, uType === 3 || uType === 2 ? 2 : 1);
       this.goalX[id] = lineX;
-      this.goalZ[id] = laneZ + (this.rand() - 0.5) * 260;
+      this.goalZ[id] = laneZ + spreadZ * 1.4;
       return;
     }
 
@@ -788,12 +1078,12 @@ export class MilitarySimulation {
       if (uType === 2 || uType === 3 || uType === 6) {
         const goNorth = this.lane[id] === 0 || (this.lane[id] === 1 && id % 2 === 0);
         this.orderState[id] = goNorth ? OrderState.FLANK_NORTH : OrderState.FLANK_SOUTH;
-        this.goalX[id] = enemyHqX * 0.42;
-        this.goalZ[id] = goNorth ? FLANK_NORTH_Z - 90 : FLANK_SOUTH_Z + 90;
+        this.goalX[id] = enemyHqX * 0.45;
+        this.goalZ[id] = goNorth ? FLANK_NORTH_Z - 110 : FLANK_SOUTH_Z + 110;
       } else {
         this.orderState[id] = OrderState.ADVANCE;
         this.goalX[id] = 0;
-        this.goalZ[id] = CENTER_AXIS_Z + (this.rand() - 0.5) * 220;
+        this.goalZ[id] = CENTER_AXIS_Z + spreadZ;
       }
       return;
     }
@@ -801,25 +1091,28 @@ export class MilitarySimulation {
     if (doctrine === 'all_out_assault') {
       this.orderState[id] = OrderState.ATTACK;
       this.goalX[id] = enemyHqX;
-      this.goalZ[id] = (this.rand() - 0.5) * 200;
+      this.goalZ[id] = spreadZ * 0.85;
       return;
     }
 
-    // Balanced doctrine: seize central objectives A/B/C; once held, push flank or enemy Rear HQ
+    // Balanced doctrine: seize central objectives A/B/C; once deep in enemy territory or closer to enemy HQ, push straight onto HQ!
     const obj = this.objectives[this.lane[id] % 3];
-    if (obj.owner !== team) {
+    const dToEnemyHq = Math.hypot(enemyHqX - this.posX[id], this.posZ[id]);
+    const dToObj = Math.hypot(obj.x - this.posX[id], obj.z - this.posZ[id]);
+    const deepInEnemyHalf = team === 'red' ? this.posX[id] > 780 : this.posX[id] < -780;
+    if (obj.owner !== team && !deepInEnemyHalf && dToObj < dToEnemyHq) {
       this.orderState[id] = OrderState.ADVANCE;
-      this.goalX[id] = obj.x;
-      this.goalZ[id] = obj.z + (this.rand() - 0.5) * 90;
-    } else if ((uType === 2 || uType === 3) && (id % 4 === 0)) {
+      this.goalX[id] = obj.x + (team === 'red' ? -45 : 45);
+      this.goalZ[id] = obj.z + spreadZ * 0.9;
+    } else if ((uType === 2 || uType === 3) && (id % 4 === 0) && !deepInEnemyHalf) {
       const goNorth = this.lane[id] === 0 || (this.lane[id] === 1 && this.rand() < 0.5);
       this.orderState[id] = goNorth ? OrderState.FLANK_NORTH : OrderState.FLANK_SOUTH;
-      this.goalX[id] = enemyHqX * 0.45;
+      this.goalX[id] = enemyHqX * 0.48;
       this.goalZ[id] = goNorth ? FLANK_NORTH_Z : FLANK_SOUTH_Z;
     } else {
       this.orderState[id] = OrderState.ATTACK;
       this.goalX[id] = enemyHqX;
-      this.goalZ[id] = obj.z * 0.4;
+      this.goalZ[id] = deepInEnemyHalf ? spreadZ * 0.5 : obj.z * 0.42 + spreadZ * 0.6;
     }
   }
 
@@ -1003,13 +1296,13 @@ export class MilitarySimulation {
   private findClosestEnemyBuilding(teamCode: number, px: number, pz: number, maxRange: number): SimBuildingState | null {
     const enemyTeam: Team = teamCode === TEAM_RED ? 'blue' : 'red';
     let best: SimBuildingState | null = null;
-    let bestD = maxRange;
+    let bestEffD = maxRange;
     for (let i = 0; i < this.buildings.length; i++) {
       const b = this.buildings[i];
       if (!b.alive || b.team !== enemyTeam) continue;
-      const d = Math.hypot(b.x - px, b.z - pz);
-      if (d <= bestD + b.radius) {
-        bestD = d;
+      const effD = Math.max(0, Math.hypot(b.x - px, b.z - pz) - b.radius);
+      if (effD <= bestEffD) {
+        bestEffD = effD;
         best = b;
       }
     }
@@ -1157,6 +1450,91 @@ export class MilitarySimulation {
         }
       }
 
+      // Phase 1: Physical gate-to-parade exit march (barracks/depot door -> parade slot facing enemy!)
+      if (this.deployPhase[i] === 1) {
+        const dx = this.rallyX[i] - this.posX[i];
+        const dz = this.rallyZ[i] - this.posZ[i];
+        const d = Math.hypot(dx, dz);
+        if (d <= 16) {
+          this.posX[i] = this.rallyX[i];
+          this.posZ[i] = this.rallyZ[i];
+          this.posY[i] = sampleTerrainHeight(this.posX[i], this.posZ[i], this.mapId);
+          this.velX[i] = 0;
+          this.velZ[i] = 0;
+          this.targetYaw[i] = myTeam === TEAM_RED ? 0 : Math.PI;
+          this.yaw[i] = this.targetYaw[i];
+          this.deployPhase[i] = 0;
+          if (!this.holdFrontline) {
+            this.assignDoctrineOrder(i, myTeam);
+          }
+        } else {
+          const exitSpeed = stats.speed * 1.45;
+          const vx = (dx / d) * exitSpeed;
+          const vz = (dz / d) * exitSpeed;
+          this.velX[i] = vx;
+          this.velZ[i] = vz;
+          this.posX[i] += vx * dt;
+          this.posZ[i] += vz * dt;
+          this.posY[i] = sampleTerrainHeight(this.posX[i], this.posZ[i], this.mapId);
+          this.targetYaw[i] = Math.atan2(-vz, vx);
+          let diff = this.targetYaw[i] - this.yaw[i];
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          this.yaw[i] += diff * Math.min(1, dt * 10);
+          this.animPhase[i] += dt * (exitSpeed * 0.55);
+        }
+        continue;
+      }
+
+      // Phase 2: Jet realistic Airbase runway takeoff roll & nose-up climb!
+      if (uType === 7 && this.deployPhase[i] === 2) {
+        if (this.holdFrontline) {
+          this.posY[i] = sampleTerrainHeight(this.posX[i], this.posZ[i], this.mapId) + 1.8;
+          this.pitch[i] = 0;
+          continue;
+        }
+        const fwd = myTeam === TEAM_RED ? 1 : -1;
+        const groundY = sampleTerrainHeight(this.posX[i], this.posZ[i], this.mapId);
+        const speedNow = Math.min(stats.speed, Math.hypot(this.velX[i], this.velZ[i]) + dt * 115);
+        this.velX[i] = fwd * speedNow;
+        this.velZ[i] = 0;
+        this.posX[i] += this.velX[i] * dt;
+        const targetAlt = groundY + stats.cruiseAlt;
+        if (speedNow >= 110) {
+          // Rotate nose-up and climb smoothly off the runway!
+          this.posY[i] = Math.min(targetAlt, this.posY[i] + dt * (44 + (speedNow - 110) * 0.35));
+          this.pitch[i] += (0.26 - this.pitch[i]) * Math.min(1, dt * 5);
+        } else {
+          this.posY[i] = groundY + 1.8;
+          this.pitch[i] = 0;
+        }
+        this.yaw[i] = fwd === 1 ? 0 : Math.PI;
+        if (this.posY[i] >= targetAlt - 2) {
+          this.deployPhase[i] = 0;
+          this.pitch[i] = 0;
+        }
+        continue;
+      }
+
+      // Phase 3: Helicopter vertical spool-up & helipad lift-off!
+      if (uType === 6 && this.deployPhase[i] === 3) {
+        const groundY = sampleTerrainHeight(this.posX[i], this.posZ[i], this.mapId);
+        if (this.holdFrontline) {
+          this.posY[i] = groundY + 1.2;
+          this.pitch[i] = 0;
+          this.animPhase[i] += dt * 4.5;
+          continue;
+        }
+        const targetAlt = groundY + stats.cruiseAlt;
+        this.posY[i] = Math.min(targetAlt, this.posY[i] + dt * 36);
+        this.pitch[i] += (-0.08 - this.pitch[i]) * Math.min(1, dt * 4);
+        this.animPhase[i] += dt * 9.0;
+        if (this.posY[i] >= targetAlt - 1.5) {
+          this.deployPhase[i] = 0;
+        }
+        continue;
+      }
+
       // Jet bombing run state machine (inbound carpet pass -> outbound turn-around)
       if (uType === 7 && !this.holdFrontline) {
         const enemyHq = getRearHqPos(myTeam === TEAM_RED ? 'blue' : 'red');
@@ -1208,6 +1586,7 @@ export class MilitarySimulation {
           const damp = 1 - Math.exp(-3.6 * dt);
           this.velX[i] += (desiredVx - this.velX[i]) * damp;
           this.velZ[i] += (desiredVz - this.velZ[i]) * damp;
+          this.pitch[i] += ((d < 360 ? -0.1 : 0.0) - this.pitch[i]) * Math.min(1, dt * 4);
         } else {
           // Outbound bank to reset for next bombing run
           const dx = this.goalX[i] - this.posX[i];
@@ -1218,6 +1597,7 @@ export class MilitarySimulation {
           const damp = 1 - Math.exp(-3.0 * dt);
           this.velX[i] += (desiredVx - this.velX[i]) * damp;
           this.velZ[i] += (desiredVz - this.velZ[i]) * damp;
+          this.pitch[i] += (0.08 - this.pitch[i]) * Math.min(1, dt * 3);
           if (d < 200) {
             this.jetPassPhase[i] = 0;
             this.jetSalvoLeft[i] = 4;
@@ -1256,11 +1636,11 @@ export class MilitarySimulation {
       const shouldRescan = i % throttleStrider === frameBucket && (!targetValid || this.cooldown[i] <= 0.15);
       if (shouldRescan) {
         let bestId = -1;
-        let bestD2 = (stats.range * 1.35) ** 2;
+        let bestEffD2 = (stats.range * 1.4) ** 2;
         const minR2 = uType === 5 ? stats.minRange * stats.minRange : 0;
         const px = this.posX[i];
         const pz = this.posZ[i];
-        const searchR = Math.min(uType === 5 ? 1100 : 720, stats.range * 1.25);
+        const searchR = Math.min(uType === 5 ? 1850 : uType === 4 ? 1240 : 880, stats.range * 1.28);
         const enemyGroundGrid = enemyTeam === TEAM_RED ? this.gridGroundRed : this.gridGroundBlue;
         const enemyAirGrid = enemyTeam === TEAM_RED ? this.gridAirRed : this.gridAirBlue;
         let checked = 0;
@@ -1270,12 +1650,28 @@ export class MilitarySimulation {
           const dx = this.posX[other] - px;
           const dz = this.posZ[other] - pz;
           const d2 = dx * dx + dz * dz;
-          if (d2 >= minR2 && d2 < bestD2) {
-            bestD2 = d2;
-            bestId = other;
+          if (d2 >= minR2) {
+            // Combined-arms target priority scoring!
+            const oType = this.unitType[other];
+            let prioWeight = 1.0;
+            if (stats.antiArmor) {
+              // RPG / Tank / Artillery prioritize heavy armor over single riflemen
+              prioWeight = oType === 3 ? 2.4 : oType === 2 ? 1.85 : oType === 5 || oType === 4 ? 1.65 : 0.72;
+            } else if (uType === 0) {
+              // Infantry focuses enemy infantry & RPG screens
+              prioWeight = oType <= 1 ? 1.75 : 0.8;
+            } else if (stats.antiAirOnly) {
+              // SAM prioritizes fast strike jets first!
+              prioWeight = oType === 7 ? 2.6 : 1.4;
+            }
+            const effD2 = d2 / prioWeight;
+            if (effD2 < bestEffD2 && d2 <= (stats.range * 1.4) ** 2) {
+              bestEffD2 = effD2;
+              bestId = other;
+            }
           }
           checked++;
-          if (checked >= 14 && bestId !== -1) return false;
+          if (checked >= 18 && bestId !== -1) return false;
         };
 
         if (stats.antiAirOnly) {
@@ -1303,10 +1699,17 @@ export class MilitarySimulation {
         const dx = this.goalX[i] - this.posX[i];
         const dz = this.goalZ[i] - this.posZ[i];
         const d = Math.hypot(dx, dz) || 1;
-        desiredVx = (dx / d) * stats.speed * 1.1;
-        desiredVz = (dz / d) * stats.speed * 1.1;
+        if (d < 42) {
+          // Regrouped at Defense Line 2 — recover morale and rejoin the fight!
+          this.morale[i] = 0.8;
+          this.assignDoctrineOrder(i, myTeam);
+        } else {
+          desiredVx = (dx / d) * stats.speed * 1.1;
+          desiredVz = (dz / d) * stats.speed * 1.1;
+        }
       } else if (uType === 5 && !targetValid && !this.holdFrontline) {
-        // Artillery checks if a close enemy rushed inside its minRange dead-zone -> pull back!
+        // Artillery is STRICTLY STATIONARY in its fortified firing pit!
+        // Only shifts back defensively if an enemy breaches minRange; otherwise fires long-range at buildings/HQ.
         const enemyG = enemyTeam === TEAM_RED ? this.gridGroundRed : this.gridGroundBlue;
         let threatId = -1;
         let threatD2 = stats.minRange * stats.minRange;
@@ -1320,10 +1723,9 @@ export class MilitarySimulation {
         });
         if (threatId >= 0) {
           const backDir = myTeam === TEAM_RED ? -1 : 1;
-          desiredVx = backDir * stats.speed * 0.95;
-          desiredVz = (this.posZ[i] >= this.posZ[threatId] ? 1 : -1) * stats.speed * 0.35;
+          desiredVx = backDir * stats.speed * 0.9;
+          desiredVz = (this.posZ[i] >= this.posZ[threatId] ? 1 : -1) * stats.speed * 0.25;
         } else {
-          // Otherwise check enemy buildings/HQ in artillery range before advancing
           const bTgt = this.findClosestEnemyBuilding(myTeam, this.posX[i], this.posZ[i], stats.range);
           if (bTgt) {
             const db = Math.hypot(bTgt.x - this.posX[i], bTgt.z - this.posZ[i]);
@@ -1335,15 +1737,6 @@ export class MilitarySimulation {
                 this.cooldown[i] = 1 / stats.fireRate;
                 this.recoil[i] = 1.0;
               }
-            }
-          } else {
-            // Advance gently toward support firing line so artillery is always active
-            const dx = this.goalX[i] - this.posX[i];
-            const dz = this.goalZ[i] - this.posZ[i];
-            const d = Math.hypot(dx, dz);
-            if (d > 45) {
-              desiredVx = (dx / d) * stats.speed;
-              desiredVz = (dz / d) * stats.speed;
             }
           }
         }
@@ -1385,6 +1778,10 @@ export class MilitarySimulation {
           desiredVz = (dz / dist) * stats.speed;
         }
       } else if (!this.holdFrontline && !stats.antiAirOnly) {
+        if (this.orderState[i] === OrderState.ENGAGE) {
+          // Target died or moved out of sight: resume marching / attacking instead of phantom ENGAGE!
+          this.assignDoctrineOrder(i, myTeam);
+        }
         const bTgt = this.findClosestEnemyBuilding(myTeam, this.posX[i], this.posZ[i], stats.range + 20);
         if (bTgt) {
           inEngageRange = true;
@@ -1413,6 +1810,16 @@ export class MilitarySimulation {
         } else if (this.orderState[i] !== OrderState.HOLD) {
           let gx = this.goalX[i];
           let gz = this.goalZ[i];
+
+          // Road-following Exit -> Highway Merge waypoint strictly inside the unit's OWN base exit corridor!
+          const inOwnBaseExit = myTeam === TEAM_RED ? this.posX[i] < -1250 : this.posX[i] > 1250;
+          if (!isAirUnit && inOwnBaseExit) {
+            const laneZ = HIGHWAY_Z[Math.max(0, Math.min(2, this.lane[i]))];
+            if (Math.abs(this.posZ[i] - laneZ) > 95) {
+              gx = this.posX[i] + (myTeam === TEAM_RED ? 180 : -180);
+              gz = laneZ;
+            }
+          }
 
           // Strict two-stage bridge waypoint guidance for ground units crossing the river!
           if (!isAirUnit && hasRiver) {
@@ -1446,25 +1853,26 @@ export class MilitarySimulation {
           const dz = gz - this.posZ[i];
           const d = Math.hypot(dx, dz);
           if (d > 22) {
-            desiredVx = (dx / d) * stats.speed;
-            desiredVz = (dz / d) * stats.speed;
+            // Cohesive Battle-Group March Pacing: keep armor aligned close to infantry speed while exiting own base!
+            const inOwnRearMarch =
+              !isAirUnit &&
+              (myTeam === TEAM_RED ? this.posX[i] < -1050 : this.posX[i] > 1050) &&
+              (uType === 2 || uType === 3);
+            const marchSpeed = inOwnRearMarch ? Math.min(stats.speed, 40) : stats.speed;
+            desiredVx = (dx / d) * marchSpeed;
+            desiredVz = (dz / d) * marchSpeed;
           } else if (this.orderState[i] === OrderState.ADVANCE) {
             this.assignDoctrineOrder(i, myTeam);
           }
         }
       } else if (stats.antiAirOnly && !this.holdFrontline) {
-        // SAM repositions onto its support line so it guards active airspace
-        const dx = this.goalX[i] - this.posX[i];
-        const dz = this.goalZ[i] - this.posZ[i];
-        const d = Math.hypot(dx, dz);
-        if (d > 40) {
-          desiredVx = (dx / d) * stats.speed;
-          desiredVz = (dz / d) * stats.speed;
-        }
+        // SAM is STRICTLY STATIONARY — holds its fortified air defense pit guarding HQ/Airbase/Front!
+        desiredVx = 0;
+        desiredVz = 0;
       }
 
       // Bounded separation steering (suppress lateral push while crossing narrow bridges!)
-      if (!isAirUnit && !crossingBridge && (!inEngageRange || this.activeUnits < 4000)) {
+      if (!isAirUnit && !crossingBridge && !stats.stationary && (!inEngageRange || this.activeUnits < 4000)) {
         const px = this.posX[i];
         const pz = this.posZ[i];
         const sepR = stats.radius * 2.4;
@@ -1514,12 +1922,24 @@ export class MilitarySimulation {
         nz = this.posZ[i] + slideSign * stats.speed * dt * 0.9;
       }
 
+      // Building obstacle avoidance for mobile ground units (zero walking through bunkers/HQ!)
+      if (!isAirUnit && !stats.stationary) {
+        const cleared = this.pushOutOfBuildings(nx, nz, stats.radius);
+        nx = cleared.x;
+        nz = cleared.z;
+      }
+
       this.posX[i] = nx;
       this.posZ[i] = nz;
       if (isAirUnit) {
         const groundY = sampleTerrainHeight(nx, nz, this.mapId);
         const bob = Math.sin(this.simTime * 2.1 + i * 0.7) * 1.4;
         this.posY[i] = Math.max(groundY + 26, groundY + stats.cruiseAlt + bob);
+        // Subtle forward nose-down pitch for cruising helicopters
+        if (uType === 6) {
+          const speedRatio = Math.min(1, Math.hypot(this.velX[i], this.velZ[i]) / Math.max(1, stats.speed));
+          this.pitch[i] += ((-0.14 * speedRatio) - this.pitch[i]) * Math.min(1, dt * 5);
+        }
       } else {
         this.posY[i] = sampleTerrainHeight(nx, nz, this.mapId);
       }
